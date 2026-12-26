@@ -984,7 +984,7 @@ template <> struct gp100_b32<GGML_TYPE_IQ4_NL> { typedef block_iq4_nl block; };
 
 // KS: how many of the block's four warps cooperate on one row group, each taking every KS-th chunk of K.
 // KS = 1 is one warp per R rows over the whole K; KS = 4 shortens that chain fourfold for short matrices.
-template <ggml_type type, int R, bool GLU, int KS>
+template <ggml_type type, int R, bool GLU, int KS, bool HAS_EPILOGUE = false>
 static __global__ void __launch_bounds__(128) gp100_mmvq_b32(
         const void * __restrict__ vW, const void * __restrict__ vG, const half * __restrict__ y, const float2 * __restrict__ ys, const float * __restrict__ s16,
         float * __restrict__ dst, const int nrows, const int nsb, const int stride_row) {
@@ -1097,7 +1097,63 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_b32(
         }
     }
 
-    if constexpr (KS == 1) {
+    if constexpr (HAS_EPILOGUE) {
+        // When !GLU && HAS_EPILOGUE, vG carries x_bias and s16 carries optional residual (both unused by b32).
+        const float * x_bias = (const float *) vG;
+        const float * x_res  = s16;
+        if constexpr (KS == 1) {
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    sum[r] += __shfl_xor_sync(0xFFFFFFFF, sum[r], o);
+                }
+            }
+            if (lane == 0) {
+#pragma unroll
+                for (int r = 0; r < R; r++) {
+                    if (row0 + r < nrows) {
+                        float val = sum[r];
+                        if (x_bias) {
+                            val += x_bias[row0 + r];
+                        }
+                        if (x_res) {
+                            val += x_res[row0 + r];
+                        }
+                        dst[row0 + r] = val;
+                    }
+                }
+            }
+        } else {
+            __shared__ float red[4][R];
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    sum[r] += __shfl_xor_sync(0xFFFFFFFF, sum[r], o);
+                }
+                if (lane == 0) {
+                    red[warp][r] = sum[r];
+                }
+            }
+            __syncthreads();
+            if (warp == 0 && lane == 0) {
+#pragma unroll
+                for (int r = 0; r < R; r++) {
+                    if (row0 + r < nrows) {
+                        float val = red[0][r] + red[1][r] + red[2][r] + red[3][r];
+                        if (x_bias) {
+                            val += x_bias[row0 + r];
+                        }
+                        if (x_res) {
+                            val += x_res[row0 + r];
+                        }
+                        dst[row0 + r] = val;
+                    }
+                }
+            }
+        }
+    } else if constexpr (KS == 1) {
         gp100_store<R, GLU>(sum, dst, row0, nrows, lane);
     } else {
         gp100_store_ksplit<R, GLU>(sum, dst, row0, nrows, lane, warp);
@@ -1470,7 +1526,9 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_mxfp4(
         float * __restrict__ dst_base,
         const int nrows, const int nb, const int64_t stride_row_bytes, const int64_t stride_exp_bytes,
         const int nchannels_y, const int64_t stride_exp_dst, const int64_t stride_tok_dst, const int64_t ids_stride,
-        const int64_t stride_bias_exp, const int64_t stride_gbias_exp, const int glu_op) {
+        const int64_t stride_bias_exp, const int64_t stride_gbias_exp, const int glu_op,
+        const float glu_alpha, const float glu_limit,
+        const float * __restrict__ w_exp_base = nullptr, const int64_t stride_w_exp = 0, const int64_t stride_w_tok = 0) {
 #if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
     constexpr int RT       = GLU ? 2 * R : R;
     constexpr int BS       = sizeof(block_mxfp4); // 17
@@ -1598,7 +1656,7 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_mxfp4(
                     res = up * ggml_cuda_op_gelu_single(gate);
                     break;
                 case GGML_GLU_OP_SWIGLU_OAI:
-                    res = ggml_cuda_op_swiglu_oai_single(gate, up);
+                    res = ggml_cuda_op_swiglu_oai_single(gate, up, glu_alpha, glu_limit);
                     break;
                 default:
                     res = up * gate;
@@ -1606,6 +1664,9 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_mxfp4(
             }
             dst[row0 + r] = res;
         } else {
+            if (w_exp_base) {
+                up *= w_exp_base[(int64_t) tok_idx * stride_w_tok + (int64_t) ch_dst * stride_w_exp];
+            }
             dst[row0 + r] = up;
         }
     };
@@ -1651,7 +1712,37 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_mxfp4(
         }
     }
 #else
-    GGML_UNUSED_VARS(vW, vG, y_base, ys_base, ids, x_bias_base, gate_bias_base, dst_base, nrows, nb, stride_row_bytes, stride_exp_bytes, nchannels_y, stride_exp_dst, stride_tok_dst, ids_stride, stride_bias_exp, stride_gbias_exp, glu_op);
+    GGML_UNUSED_VARS(vW, vG, y_base, ys_base, ids, x_bias_base, gate_bias_base, dst_base, nrows, nb, stride_row_bytes, stride_exp_bytes, nchannels_y, stride_exp_dst, stride_tok_dst, ids_stride, stride_bias_exp, stride_gbias_exp, glu_op, glu_alpha, glu_limit, w_exp_base, stride_w_exp, stride_w_tok);
+    NO_DEVICE_CODE;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+}
+
+// Fast L2-resident reduction across active experts (+ optional residual ADD) after same-expert weighted down_proj.
+// Preserves exact left-to-right FP32 summation order (((e0 + e1) + e2) + ...).
+template <bool HAS_RES>
+static __global__ void gp100_moe_sum_add(
+        const float * __restrict__ src,
+        const float * __restrict__ residual,
+        float * __restrict__ dst,
+        const int nrows, const int n_expert_used,
+        const int64_t stride_res_tok, const int64_t stride_dst_tok) {
+#if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tok = blockIdx.y;
+    if (row >= nrows) {
+        return;
+    }
+    const float * base = src + (int64_t) tok * n_expert_used * nrows + row;
+    float total = base[0];
+    for (int e = 1; e < n_expert_used; ++e) {
+        total += base[(int64_t) e * nrows];
+    }
+    if constexpr (HAS_RES) {
+        total += residual[(int64_t) tok * stride_res_tok + row];
+    }
+    dst[(int64_t) tok * stride_dst_tok + row] = total;
+#else
+    GGML_UNUSED_VARS(src, residual, dst, nrows, n_expert_used, stride_res_tok, stride_dst_tok);
     NO_DEVICE_CODE;
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
 }
@@ -1698,20 +1789,39 @@ bool ggml_cuda_gp100_mmvq_supported(const int cc, const ggml_tensor * src0, cons
             return false;
         }
         if (ids != nullptr) {
+            if (fusion != nullptr) {
+                if (fusion->x_bias && (fusion->x_bias->ne[0] != dst->ne[0] || fusion->x_bias->ne[1] != src0->ne[2] ||
+                                       fusion->x_bias->ne[2] != 1 || fusion->x_bias->ne[3] != 1)) {
+                    return false;
+                }
+                if (fusion->gate_bias && (fusion->gate_bias->ne[0] != dst->ne[0] || fusion->gate_bias->ne[1] != src0->ne[2] ||
+                                          fusion->gate_bias->ne[2] != 1 || fusion->gate_bias->ne[3] != 1)) {
+                    return false;
+                }
+            }
             return ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
                    ids->ne[0] == dst->ne[1] && ids->ne[1] == dst->ne[2] &&
                    src1->ne[2] == dst->ne[2] && dst->ne[2] >= 1 && dst->ne[2] <= 8;
         }
         const int64_t ncols = gp100_ncols(src1);
+        if (fusion != nullptr && ncols != 1) {
+            return false;
+        }
         return src0->ne[2] == 1 && ncols >= 1 && ncols <= 8 && gp100_ncols(dst) == ncols && src1->ne[1] == dst->ne[1];
     }
     if (ids) {
         return false;
     }
-    if (fusion) { // only the plain gate/up/SWIGLU fusion: no biases, no scales
-        if (!fusion->gate || fusion->x_bias || fusion->gate_bias || fusion->x_scale || fusion->gate_scale ||
-            fusion->glu_op != GGML_GLU_OP_SWIGLU || fusion->gate->type != src0->type ||
-            fusion->gate->nb[1] != src0->nb[1] || (uintptr_t) fusion->gate->data % 16 != 0) {
+    if (fusion) { // plain gate/up/SWIGLU fusion (no biases/scales), OR Q8_0 bias-only fusion
+        const bool plain_bias = !fusion->gate && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale &&
+                                fusion->x_bias != nullptr && src0->type == GGML_TYPE_Q8_0 &&
+                                fusion->x_bias->type == GGML_TYPE_F32 && fusion->x_bias->nb[0] == sizeof(float) &&
+                                fusion->x_bias->ne[0] == dst->ne[0] && ggml_nrows(fusion->x_bias) == 1;
+        const bool plain_glu  = fusion->gate != nullptr && !fusion->x_bias && !fusion->gate_bias &&
+                                !fusion->x_scale && !fusion->gate_scale && fusion->glu_op == GGML_GLU_OP_SWIGLU &&
+                                fusion->gate->type == src0->type && fusion->gate->nb[1] == src0->nb[1] &&
+                                (uintptr_t) fusion->gate->data % 16 == 0;
+        if (!plain_bias && !plain_glu) {
             return false;
         }
     }
@@ -1979,9 +2089,10 @@ void ggml_cuda_gp100_mmvq(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         char * base = nullptr;
         size_t off_ys = GP100_OFF_YS;
         bool   hit    = false;
-        if (nvecs_y == 1 && gp100_cache_enabled() && K <= GP100_ACT_CACHE_MAX_K) {
+        if (nchannels_y == 1 && stride_tok_y == K && gp100_cache_enabled() && K * n_tokens <= GP100_ACT_CACHE_MAX_K) {
             gp100_act_cache & c = gp100_cache(ctx);
-            if (c.src1 == src1 && c.data == src1->data && c.K == K && c.ncols == 1 && c.epoch == ctx.graph_epoch) {
+            const bool key_match = (c.src1 == src1) || (src1->view_src != nullptr && c.src1 == src1->view_src);
+            if (key_match && c.data == src1->data && c.K == K && c.ncols == n_tokens && c.epoch == ctx.graph_epoch) {
                 hit  = true;
                 base = c.buf;
             }
@@ -2010,6 +2121,8 @@ void ggml_cuda_gp100_mmvq(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         const int64_t stride_bias_exp  = (x_bias_d && ids) ? (fusion->x_bias->nb[1] / sizeof(float)) : 0;
         const int64_t stride_gbias_exp = (gate_bias_d && ids) ? (fusion->gate_bias->nb[1] / sizeof(float)) : 0;
         const int     glu_op           = fusion ? (int) fusion->glu_op : 0;
+        const float   glu_alpha        = (gate_d && glu_op == GGML_GLU_OP_SWIGLU_OAI) ? ggml_get_op_params_f32(dst, 2) : 1.702f;
+        const float   glu_limit        = (gate_d && glu_op == GGML_GLU_OP_SWIGLU_OAI) ? ggml_get_op_params_f32(dst, 3) : 7.0f;
         const bool    has_glu          = gate_d != nullptr;
         const bool    has_bias         = x_bias_d != nullptr || gate_bias_d != nullptr;
 
@@ -2019,7 +2132,7 @@ void ggml_cuda_gp100_mmvq(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         gp100_mmvq_mxfp4<R_, KS_, GLU_, BIAS_><<<grid, 128, 0, stream>>>(                                  \
             (const char *) src0->data, gate_d, y, ys, ids_d, x_bias_d, gate_bias_d, (float *) dst->data,   \
             nrows, nb32, src0->nb[1], src0->nb[2], nchannels_y, stride_exp_dst, stride_tok_dst,            \
-            ids_stride, stride_bias_exp, stride_gbias_exp, glu_op);                                        \
+            ids_stride, stride_bias_exp, stride_gbias_exp, glu_op, glu_alpha, glu_limit);                  \
     } while (0)
 
         if (has_glu) {
@@ -2076,10 +2189,201 @@ void ggml_cuda_gp100_mmvq(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     const int stride_row = src0->nb[1] / ggml_type_size(src0->type);
     if (ncols > 1) {
         gp100_dispatch_nc(src0->type, src0->data, y, ys, s16, (float *) dst->data, nrows, nsb, stride_row, ncols, gp100_col_stride(dst), stream);
-    } else if (fusion) {
+    } else if (fusion && fusion->gate) {
         gp100_dispatch<true >(src0->type, src0->data, fusion->gate->data, y, ys, s16, (float *) dst->data, nrows, nsb, stride_row, stream);
+    } else if (fusion && fusion->x_bias && src0->type == GGML_TYPE_Q8_0) {
+        if (nrows < 2048) {
+            gp100_launch<(gp100_mmvq_b32<GGML_TYPE_Q8_0, 1, false, 4, true>), 1, 4>(
+                src0->data, fusion->x_bias->data, y, ys, nullptr, (float *) dst->data, nrows, nsb, stride_row, stream);
+        } else {
+            gp100_launch<(gp100_mmvq_b32<GGML_TYPE_Q8_0, 4, false, 1, true>), 4, 1>(
+                src0->data, fusion->x_bias->data, y, ys, nullptr, (float *) dst->data, nrows, nsb, stride_row, stream);
+        }
     } else {
         gp100_dispatch<false>(src0->type, src0->data, nullptr,            y, ys, s16, (float *) dst->data, nrows, nsb, stride_row, stream);
+    }
+}
+
+bool ggml_cuda_gp100_mmvq_q8_0_bias_res_supported(const int cc, const ggml_tensor * src0, const ggml_tensor * src1,
+                                                  const ggml_tensor * x_bias, const ggml_tensor * residual,
+                                                  const ggml_tensor * dst) {
+    if (!src0 || !src1 || !x_bias || !residual || !dst || src0->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (residual->type != GGML_TYPE_F32 || !ggml_are_same_shape(residual, dst) || residual->nb[0] != sizeof(float)) {
+        return false;
+    }
+    ggml_cuda_mm_fusion_args_host fusion{};
+    fusion.x_bias = x_bias;
+    return ggml_cuda_gp100_mmvq_supported(cc, src0, src1, nullptr, dst, &fusion);
+}
+
+void ggml_cuda_gp100_mmvq_q8_0_bias_res(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+                                        const ggml_tensor * src1, const ggml_tensor * x_bias,
+                                        const ggml_tensor * residual, ggml_tensor * dst) {
+    cudaStream_t stream  = ctx.stream();
+    const int64_t K      = src0->ne[0];
+    const int64_t nrows  = src0->ne[1];
+    const int     nb32   = (int) (K / 32);
+    const int stride_row = (int) (src0->nb[1] / ggml_type_size(src0->type));
+
+    ggml_cuda_pool_alloc<char> tmp(ctx.pool());
+    char * base;
+    size_t off_ys  = GP100_OFF_YS;
+    size_t off_s16 = GP100_OFF_S16;
+    bool   hit     = false;
+    if (gp100_cache_enabled() && K <= GP100_ACT_CACHE_MAX_K) {
+        gp100_act_cache & c = gp100_cache(ctx);
+        hit = c.src1 == src1 && c.data == src1->data && c.K == K && c.ncols == 1 && c.epoch == ctx.graph_epoch;
+        c.src1 = src1; c.data = src1->data; c.K = K; c.ncols = 1; c.epoch = ctx.graph_epoch;
+        base = c.buf;
+    } else {
+        const int64_t n = std::max<int64_t>(K, GP100_ACT_CACHE_MAX_K);
+        off_ys  = GGML_PAD(n * sizeof(half), 256);
+        off_s16 = off_ys + GGML_PAD(n / 32 * sizeof(float2), 256);
+        base    = tmp.alloc(off_s16 + n / 16 * sizeof(float));
+    }
+    half   * y   = (half   *) base;
+    float2 * ys  = (float2 *) (base + off_ys);
+    float  * s16 = (float  *) (base + off_s16);
+    if (!hit) {
+        gp100_prep_act<<<(nb32 + 3) / 4, 128, 0, stream>>>((const float *) src1->data, y, ys, s16, nb32, nb32, gp100_col_stride(src1));
+    }
+
+    if (nrows < 2048) {
+        gp100_launch<(gp100_mmvq_b32<GGML_TYPE_Q8_0, 1, false, 4, true>), 1, 4>(
+            src0->data, x_bias->data, y, ys, (const float *) residual->data, (float *) dst->data, nrows, nb32, stride_row, stream);
+    } else {
+        gp100_launch<(gp100_mmvq_b32<GGML_TYPE_Q8_0, 4, false, 1, true>), 4, 1>(
+            src0->data, x_bias->data, y, ys, (const float *) residual->data, (float *) dst->data, nrows, nb32, stride_row, stream);
+    }
+}
+
+bool ggml_cuda_gp100_mmvq_mxfp4_reduce_supported(const int cc, const ggml_tensor * src0, const ggml_tensor * src1,
+                                                 const ggml_tensor * ids, const ggml_tensor * x_bias,
+                                                 const ggml_tensor * weights, const ggml_tensor * residual,
+                                                 const ggml_tensor * dst) {
+    if (cc != GGML_CUDA_CC_PASCAL || GGML_CUDA_CC_IS_AMD(cc) || GGML_CUDA_CC_IS_MTHREADS(cc)) {
+        return false;
+    }
+    static const bool disabled = getenv("GGML_CUDA_GP100_MMVQ_DISABLE") != nullptr ||
+                                 getenv("GGML_CUDA_GP100_MOE_REDUCE_DISABLE") != nullptr;
+    if (disabled || !src0 || !src1 || !ids || !weights || !dst) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_MXFP4 || src0->ne[0] % QK_MXFP4 != 0 || src0->ne[3] != 1) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || src1->ne[0] != src0->ne[0] || src1->ne[3] != 1 ||
+        src1->nb[0] != sizeof(float) || src1->nb[1] % sizeof(float) != 0 || src1->nb[2] % sizeof(float) != 0) {
+        return false;
+    }
+    if (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->nb[1] % sizeof(int32_t) != 0 ||
+        ids->ne[0] < 2 || ids->ne[0] > 16 || ids->ne[1] < 1 || ids->ne[1] > 8 ||
+        src1->ne[2] != ids->ne[1] || src1->ne[1] < 1 || ids->ne[0] % src1->ne[1] != 0) {
+        return false;
+    }
+    if (weights->type != GGML_TYPE_F32 || weights->ne[0] != 1 || weights->ne[1] != ids->ne[0] ||
+        weights->ne[2] != ids->ne[1] || weights->ne[3] != 1 ||
+        weights->nb[0] != sizeof(float) || weights->nb[1] % sizeof(float) != 0 || weights->nb[2] % sizeof(float) != 0) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F32 || dst->ne[0] != src0->ne[1] || dst->ne[1] != ids->ne[1] ||
+        dst->ne[2] != 1 || dst->ne[3] != 1 || dst->nb[0] != sizeof(float) || dst->nb[1] % sizeof(float) != 0) {
+        return false;
+    }
+    if (x_bias && (x_bias->type != GGML_TYPE_F32 || x_bias->ne[0] != src0->ne[1] || x_bias->ne[1] != src0->ne[2] ||
+                   x_bias->ne[2] != 1 || x_bias->ne[3] != 1 ||
+                   x_bias->nb[0] != sizeof(float) || x_bias->nb[1] % sizeof(float) != 0)) {
+        return false;
+    }
+    if (residual && (residual->type != GGML_TYPE_F32 || !ggml_are_same_shape(residual, dst) ||
+                     residual->nb[0] != sizeof(float) || residual->nb[1] % sizeof(float) != 0)) {
+        return false;
+    }
+    return true;
+}
+
+void ggml_cuda_gp100_mmvq_mxfp4_reduce(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+                                       const ggml_tensor * src1, const ggml_tensor * ids,
+                                       const ggml_tensor * x_bias, const ggml_tensor * weights,
+                                       const ggml_tensor * residual, ggml_tensor * dst) {
+    cudaStream_t stream = ctx.stream();
+    const int64_t K            = src0->ne[0];
+    const int64_t nrows        = src0->ne[1];
+    const int     nb32         = (int) (K / 32);
+    const int     n_expert_used = (int) ids->ne[0];
+    const int     n_tokens     = (int) ids->ne[1];
+    const int     nchannels_y  = (int) src1->ne[1];
+    const int     nvecs_y      = n_tokens * nchannels_y;
+    const int64_t stride_ch_y  = src1->nb[1] / sizeof(float);
+    const int64_t stride_tok_y = src1->nb[2] / sizeof(float);
+
+    ggml_cuda_pool_alloc<char> tmp(ctx.pool());
+    char * base = nullptr;
+    size_t off_ys = GP100_OFF_YS;
+    bool   hit    = false;
+    if (nchannels_y == 1 && stride_tok_y == K && gp100_cache_enabled() && K * n_tokens <= GP100_ACT_CACHE_MAX_K) {
+        gp100_act_cache & c = gp100_cache(ctx);
+        const bool key_match = (c.src1 == src1) || (src1->view_src != nullptr && c.src1 == src1->view_src);
+        if (key_match && c.data == src1->data && c.K == K && c.ncols == n_tokens && c.epoch == ctx.graph_epoch) {
+            hit  = true;
+            base = c.buf;
+        }
+    }
+    if (!hit) {
+        const int64_t n = std::max<int64_t>(K * nvecs_y, GP100_ACT_CACHE_MAX_K);
+        off_ys = GGML_PAD(n * sizeof(half), 256);
+        base   = tmp.alloc(off_ys + n / 32 * sizeof(float2));
+    }
+    half   * y  = (half   *) base;
+    float2 * ys = (float2 *) (base + off_ys);
+    if (!hit) {
+        const int nblk = nb32 * nvecs_y;
+        gp100_prep_act_2d<<<(nblk + 3) / 4, 128, 0, stream>>>(
+            (const float *) src1->data, y, ys, nblk, nb32, nchannels_y, stride_ch_y, stride_tok_y);
+    }
+
+    const int32_t * ids_d          = (const int32_t *) ids->data;
+    const float   * x_bias_d       = x_bias ? (const float *) x_bias->data : nullptr;
+    const float   * weights_d      = (const float *) weights->data;
+    const float   * residual_d     = residual ? (const float *) residual->data : nullptr;
+    const int64_t   ids_stride     = ids->nb[1] / sizeof(int32_t);
+    const int64_t   stride_bias_exp = x_bias ? (x_bias->nb[1] / sizeof(float)) : 0;
+    const int64_t   stride_w_exp   = weights->nb[1] / sizeof(float);
+    const int64_t   stride_w_tok   = weights->nb[2] / sizeof(float);
+    const int64_t   stride_res_tok = residual ? (residual->nb[1] / sizeof(float)) : 0;
+    const int64_t   stride_dst_tok = dst->nb[1] / sizeof(float);
+
+    ggml_cuda_pool_alloc<float> tmp_exp(ctx.pool(), (size_t) nrows * n_expert_used * n_tokens);
+    const int64_t stride_exp_tmp = nrows;
+    const int64_t stride_tok_tmp = nrows * n_expert_used;
+
+#define LAUNCH_MXFP4_W(R_, KS_, BIAS_)                                                                     \
+    do {                                                                                                   \
+        const dim3 grid((nrows + (4 / (KS_)) * (R_) - 1) / ((4 / (KS_)) * (R_)), n_expert_used, n_tokens); \
+        gp100_mmvq_mxfp4<R_, KS_, false, BIAS_><<<grid, 128, 0, stream>>>(                                 \
+            (const char *) src0->data, nullptr, y, ys, ids_d, x_bias_d, nullptr, tmp_exp.get(),            \
+            (int) nrows, nb32, src0->nb[1], src0->nb[2], nchannels_y, stride_exp_tmp, stride_tok_tmp,      \
+            ids_stride, stride_bias_exp, 0, 0, 1.702f, 7.0f, weights_d, stride_w_exp, stride_w_tok);       \
+    } while (0)
+
+    if (nrows < 256) {
+        if (x_bias_d) { LAUNCH_MXFP4_W(1, 4, true ); }
+        else          { LAUNCH_MXFP4_W(1, 4, false); }
+    } else {
+        if (x_bias_d) { LAUNCH_MXFP4_W(4, 1, true ); }
+        else          { LAUNCH_MXFP4_W(4, 1, false); }
+    }
+#undef LAUNCH_MXFP4_W
+
+    const dim3 sum_grid((nrows + 127) / 128, n_tokens);
+    if (residual_d) {
+        gp100_moe_sum_add<true><<<sum_grid, 128, 0, stream>>>(
+            tmp_exp.get(), residual_d, (float *) dst->data, (int) nrows, n_expert_used, stride_res_tok, stride_dst_tok);
+    } else {
+        gp100_moe_sum_add<false><<<sum_grid, 128, 0, stream>>>(
+            tmp_exp.get(), nullptr, (float *) dst->data, (int) nrows, n_expert_used, 0, stride_dst_tok);
     }
 }
 

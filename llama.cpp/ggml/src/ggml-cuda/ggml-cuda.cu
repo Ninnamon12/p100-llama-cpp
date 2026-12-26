@@ -1803,10 +1803,12 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor,
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     if (cc == GGML_CUDA_CC_PASCAL) {
         // GP100: only fuse when the fp16 MMVQ kernel handles this exact fusion (otherwise it falls back to int8)
-        if (tensor->op != GGML_OP_MUL_MAT || !dst_fused || !fusion ||
+        if ((tensor->op != GGML_OP_MUL_MAT && tensor->op != GGML_OP_MUL_MAT_ID) || !dst_fused || !fusion ||
             !ggml_cuda_gp100_mmvq_supported(cc, src0, src1, tensor->src[2], dst_fused, fusion)) {
             return false;
         }
+        // gp100_mmvq_supported already validates batch bounds (ncols == 1 for dense fusion, ne[2] <= 8 for MUL_MAT_ID)
+        return use_mul_mat_vec_q;
     } else if (cc <= GGML_CUDA_CC_PASCAL) {
         return false;
     }
@@ -1870,6 +1872,28 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
         return;
+    }
+    // GP100: large vocabulary heads (e.g. 201k-vocab Q8_0 lm_head) would dequantize >1 GiB to fp16 in
+    // cuBLAS when ne11 > 8 (e.g. two concurrent speculative-decoding slots verifying 8 tokens each).
+    // Chunking across gp100_mmvq avoids the >1 GiB VMM allocation and is faster up to ne11 <= 32.
+    if (cc == GGML_CUDA_CC_PASCAL && ne11 > MMVQ_MAX_BATCH_SIZE && ne11 <= 32 &&
+        ne01 >= 32768 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && ne2 == 1 && ne3 == 1 &&
+        src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float)) {
+        ggml_tensor s1_chunk = *src1;
+        ggml_tensor d_chunk  = *dst;
+        s1_chunk.ne[1] = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, ne11);
+        d_chunk.ne[1]  = s1_chunk.ne[1];
+        if (ggml_cuda_gp100_mmvq_supported(cc, src0, &s1_chunk, nullptr, &d_chunk, nullptr)) {
+            for (int64_t c0 = 0; c0 < ne11; c0 += MMVQ_MAX_BATCH_SIZE) {
+                const int64_t nc = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, ne11 - c0);
+                s1_chunk.ne[1] = nc;
+                d_chunk.ne[1]  = nc;
+                s1_chunk.data  = (char *) src1->data + c0 * src1->nb[1];
+                d_chunk.data   = (char *) dst->data  + c0 * dst->nb[1];
+                ggml_cuda_gp100_mmvq(ctx, src0, &s1_chunk, nullptr, &d_chunk, nullptr);
+            }
+            return;
+        }
     }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
@@ -4246,13 +4270,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
-                ggml_cuda_mm_fusion_args_host fusion_data{};
-                fusion_data.gate      = gate_n->src[0];
-                fusion_data.x_bias    = up_bias_tensor;
-                fusion_data.gate_bias = gate_bias_tensor;
-                fusion_data.glu_op    = ggml_get_glu_op(glu);
+            ggml_cuda_mm_fusion_args_host fusion_data{};
+            fusion_data.gate      = gate_n->src[0];
+            fusion_data.x_bias    = up_bias_tensor;
+            fusion_data.gate_bias = gate_bias_tensor;
+            fusion_data.glu_op    = ggml_get_glu_op(glu);
 
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, glu, &fusion_data)) {
                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 5;
@@ -4261,19 +4285,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
             if (op == GGML_OP_MUL_MAT_ID) {
                 const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
-                if (src1->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc)) {
-                    ggml_cuda_mm_fusion_args_host fusion_data{};
-                    fusion_data.gate      = gate_n->src[0];
-                    fusion_data.x_bias    = up_bias_tensor;
-                    fusion_data.gate_bias = gate_bias_tensor;
-                    fusion_data.glu_op    = ggml_get_glu_op(glu);
-
-                    if (ggml_cuda_gp100_mmq_mxfp4_supported(cc, src0, src1, ids, glu, &fusion_data)) {
-                        ggml_cuda_gp100_mmq_mxfp4(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
-                        fused_mul_mat_vec = true;
-                        fused_node_count  = 5;
-                        break;
-                    }
+                if (src1->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc) &&
+                    ggml_cuda_gp100_mmq_mxfp4_supported(cc, src0, src1, ids, glu, &fusion_data)) {
+                    ggml_cuda_gp100_mmq_mxfp4(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 5;
+                    break;
                 }
             }
         } else if (ggml_cuda_can_fuse(cgraph, i, { op, op, GGML_OP_GLU }, {})) {
@@ -4422,6 +4439,190 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return fused_node_count - 1;
     }
 
+    // GP100 sm_60: fuse MoE down_proj MUL_MAT_ID (+ optional ADD_ID bias) + router-weight MUL +
+    // E x VIEW + (E-1) x ADD reduction (+ optional trailing residual ADD) for decode batches 1..8.
+    if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->type == GGML_TYPE_MXFP4 &&
+        node->ne[2] >= 1 && node->ne[2] <= 8 &&
+        ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_PASCAL) {
+        const ggml_tensor * mm_node = node;
+        const int E = (int) mm_node->ne[1];
+        if (E >= 2 && E <= 14) { // 2*E + 3 <= 31 < 32 (ggml_can_fuse_subgraph limit)
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            const ggml_tensor * src0 = mm_node->src[0];
+            const ggml_tensor * src1 = mm_node->src[1];
+            const ggml_tensor * ids  = mm_node->src[2];
+
+            const bool has_bias = (i + 1 < cgraph->n_nodes) && (cgraph->nodes[i + 1]->op == GGML_OP_ADD_ID);
+            const int n_base = 2 * E + 1 + (has_bias ? 1 : 0);
+            if (i + n_base <= cgraph->n_nodes) {
+                ggml_op ops[32];
+                int p = 0;
+                ops[p++] = GGML_OP_MUL_MAT_ID;
+                if (has_bias) {
+                    ops[p++] = GGML_OP_ADD_ID;
+                }
+                ops[p++] = GGML_OP_MUL;
+                for (int k = 0; k < E; ++k) {
+                    ops[p++] = GGML_OP_VIEW;
+                }
+                for (int k = 1; k < E; ++k) {
+                    ops[p++] = GGML_OP_ADD;
+                }
+
+                const int moe_out_idx = i + n_base - 1;
+                const ggml_tensor * x_bias = nullptr;
+                const ggml_tensor * prev   = mm_node;
+                bool shape_ok = true;
+
+                if (has_bias) {
+                    const ggml_tensor * bias_node = cgraph->nodes[i + 1];
+                    if (bias_node->src[0] != mm_node || bias_node->src[2] != ids) {
+                        shape_ok = false;
+                    }
+                    x_bias = bias_node->src[1];
+                    prev   = bias_node;
+                }
+
+                const int mul_idx = i + 1 + (has_bias ? 1 : 0);
+                const ggml_tensor * mul_node = cgraph->nodes[mul_idx];
+                const ggml_tensor * weights  = nullptr;
+                if (shape_ok) {
+                    if (mul_node->op != GGML_OP_MUL || !ggml_are_same_shape(mul_node, prev)) {
+                        shape_ok = false;
+                    } else if (mul_node->src[0] == prev) {
+                        weights = mul_node->src[1];
+                    } else if (mul_node->src[1] == prev) {
+                        weights = mul_node->src[0];
+                    } else {
+                        shape_ok = false;
+                    }
+                }
+
+                const int view_start = mul_idx + 1;
+                if (shape_ok) {
+                    for (int k = 0; k < E; ++k) {
+                        const ggml_tensor * vk = cgraph->nodes[view_start + k];
+                        if (vk->op != GGML_OP_VIEW || vk->src[0] != mul_node || vk->view_src != mul_node ||
+                            vk->type != GGML_TYPE_F32 || vk->ne[0] != mm_node->ne[0] || vk->ne[1] != mm_node->ne[2] ||
+                            vk->ne[2] != 1 || vk->ne[3] != 1 || vk->nb[0] != sizeof(float) ||
+                            vk->nb[1] != mul_node->nb[2] || vk->view_offs != (size_t) k * mul_node->nb[1]) {
+                            shape_ok = false;
+                            break;
+                        }
+                    }
+                }
+
+                const int add_start = view_start + E;
+                if (shape_ok) {
+                    const ggml_tensor * acc = cgraph->nodes[view_start];
+                    for (int k = 1; k < E; ++k) {
+                        const ggml_tensor * ak = cgraph->nodes[add_start + k - 1];
+                        const ggml_tensor * vk = cgraph->nodes[view_start + k];
+                        if (ak->op != GGML_OP_ADD ||
+                            !((ak->src[0] == acc && ak->src[1] == vk) || (ak->src[1] == acc && ak->src[0] == vk))) {
+                            shape_ok = false;
+                            break;
+                        }
+                        acc = ak;
+                    }
+                }
+
+                if (shape_ok) {
+                    ggml_tensor * moe_out = cgraph->nodes[moe_out_idx];
+
+                    // Try extending with trailing residual ADD (l_out = moe_out + residual)
+                    if (i + n_base < cgraph->n_nodes && cgraph->nodes[i + n_base]->op == GGML_OP_ADD) {
+                        ggml_tensor * res_node = cgraph->nodes[i + n_base];
+                        const ggml_tensor * residual = nullptr;
+                        if (res_node->src[0] == moe_out) {
+                            residual = res_node->src[1];
+                        } else if (res_node->src[1] == moe_out) {
+                            residual = res_node->src[0];
+                        }
+                        if (residual != nullptr) {
+                            ops[n_base] = GGML_OP_ADD;
+                            const int out_res[] = { i + n_base };
+                            auto overlaps_ext = [&](const ggml_tensor * a, const ggml_tensor * b) {
+                                if (!b || !b->buffer || !a->buffer) {
+                                    return false;
+                                }
+                                const int64_t a0 = (int64_t) a->data;
+                                const int64_t a1 = a0 + (int64_t) ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+                                const int64_t b0 = (int64_t) b->data;
+                                const int64_t b1 = b0 + (int64_t) ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+                                return (b0 <= a0 && a0 < b1) || (a0 <= b0 && b0 < a1);
+                            };
+                            const bool mem_ok =
+                                !overlaps_ext(res_node, src0) && !overlaps_ext(res_node, src1) &&
+                                !overlaps_ext(res_node, ids)  && !overlaps_ext(res_node, x_bias) &&
+                                !overlaps_ext(res_node, weights) &&
+                                (!overlaps_ext(res_node, residual) ||
+                                 (res_node->data == residual->data && res_node->nb[1] == residual->nb[1]));
+
+                            if (mem_ok &&
+                                ggml_can_fuse_subgraph(cgraph, i, n_base + 1, ops, out_res, 1) &&
+                                ggml_cuda_gp100_mmvq_mxfp4_reduce_supported(cc, src0, src1, ids, x_bias, weights, residual, res_node)) {
+                                ggml_cuda_gp100_mmvq_mxfp4_reduce(*cuda_ctx, src0, src1, ids, x_bias, weights, residual, res_node);
+                                return n_base;
+                            }
+                        }
+                    }
+
+                    // Otherwise fuse just the MoE down_proj + optional bias + weights + expert reduction
+                    const int out_base[] = { moe_out_idx };
+                    if (ggml_can_fuse_subgraph(cgraph, i, n_base, ops, out_base, 1) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_base, out_base, 1) &&
+                        ggml_cuda_gp100_mmvq_mxfp4_reduce_supported(cc, src0, src1, ids, x_bias, weights, nullptr, moe_out)) {
+                        ggml_cuda_gp100_mmvq_mxfp4_reduce(*cuda_ctx, src0, src1, ids, x_bias, weights, nullptr, moe_out);
+                        return n_base - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // GP100 sm_60: fuse Q8_0 dense MUL_MAT + bias ADD + residual ADD (e.g. wo + wo_b + inpSA at ncols == 1).
+    if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_Q8_0 &&
+        node->ne[1] == 1 && node->ne[2] == 1 &&
+        ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_PASCAL &&
+        i + 2 < cgraph->n_nodes &&
+        cgraph->nodes[i + 1]->op == GGML_OP_ADD && cgraph->nodes[i + 2]->op == GGML_OP_ADD) {
+        const ggml_tensor * mm_node   = node;
+        const ggml_tensor * bias_node = cgraph->nodes[i + 1];
+        ggml_tensor       * res_node  = cgraph->nodes[i + 2];
+        const ggml_tensor * x_bias    = bias_node->src[0] == mm_node ? bias_node->src[1]
+                                      : (bias_node->src[1] == mm_node ? bias_node->src[0] : nullptr);
+        const ggml_tensor * residual  = res_node->src[0] == bias_node ? res_node->src[1]
+                                      : (res_node->src[1] == bias_node ? res_node->src[0] : nullptr);
+        if (x_bias && residual &&
+            ggml_are_same_shape(bias_node->src[0], bias_node->src[1]) &&
+            ggml_are_same_shape(res_node->src[0], res_node->src[1])) {
+            const ggml_op ops3[] = { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD };
+            const int out3[]     = { i + 2 };
+            auto overlaps_ext = [&](const ggml_tensor * a, const ggml_tensor * b) {
+                if (!b || !b->buffer || !a->buffer) {
+                    return false;
+                }
+                const int64_t a0 = (int64_t) a->data;
+                const int64_t a1 = a0 + (int64_t) ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+                const int64_t b0 = (int64_t) b->data;
+                const int64_t b1 = b0 + (int64_t) ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+                return (b0 <= a0 && a0 < b1) || (a0 <= b0 && b0 < a1);
+            };
+            const bool mem_ok =
+                !overlaps_ext(res_node, mm_node->src[0]) && !overlaps_ext(res_node, mm_node->src[1]) &&
+                !overlaps_ext(res_node, x_bias) &&
+                (!overlaps_ext(res_node, residual) || res_node->data == residual->data);
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            if (mem_ok &&
+                ggml_can_fuse_subgraph(cgraph, i, 3, ops3, out3, 1) &&
+                ggml_cuda_gp100_mmvq_q8_0_bias_res_supported(cc, mm_node->src[0], mm_node->src[1], x_bias, residual, res_node)) {
+                ggml_cuda_gp100_mmvq_q8_0_bias_res(*cuda_ctx, mm_node->src[0], mm_node->src[1], x_bias, residual, res_node);
+                return 2;
+            }
+        }
+    }
+
     // mul_mat + add
     for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
         const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
@@ -4471,7 +4672,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             break;
         }
 
-        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node, bias_node, &fusion_data)) {
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
             fused_mul_mat_vec = true;
             fused_node_count  = 2;

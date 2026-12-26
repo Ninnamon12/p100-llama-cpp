@@ -10,6 +10,27 @@ bool ggml_cuda_gp100_mmvq_supported(int cc, const ggml_tensor * src0, const ggml
 void ggml_cuda_gp100_mmvq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
                           ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);
 
+// GP100 (sm_60) fp16 HFMA2 MXFP4 MUL_MAT_ID fused with optional ADD_ID bias, router-weight MUL,
+// expert sum reduction across active experts, and optional residual ADD (decode batch 1..8).
+bool ggml_cuda_gp100_mmvq_mxfp4_reduce_supported(int cc, const ggml_tensor * src0, const ggml_tensor * src1,
+                                                 const ggml_tensor * ids, const ggml_tensor * x_bias,
+                                                 const ggml_tensor * weights, const ggml_tensor * residual,
+                                                 const ggml_tensor * dst);
+
+void ggml_cuda_gp100_mmvq_mxfp4_reduce(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+                                       const ggml_tensor * src1, const ggml_tensor * ids,
+                                       const ggml_tensor * x_bias, const ggml_tensor * weights,
+                                       const ggml_tensor * residual, ggml_tensor * dst);
+
+// GP100 (sm_60) fp16 Q8_0 dense MUL_MAT fused with bias ADD + residual ADD (ncols == 1).
+bool ggml_cuda_gp100_mmvq_q8_0_bias_res_supported(int cc, const ggml_tensor * src0, const ggml_tensor * src1,
+                                                  const ggml_tensor * x_bias, const ggml_tensor * residual,
+                                                  const ggml_tensor * dst);
+
+void ggml_cuda_gp100_mmvq_q8_0_bias_res(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+                                        const ggml_tensor * src1, const ggml_tensor * x_bias,
+                                        const ggml_tensor * residual, ggml_tensor * dst);
+
 // GP100 (sm_60) fp16 HFMA2 tiled GEMM for MoE MXFP4 MUL_MAT_ID prefill (replaces dp4a-emulated MMQ).
 // Supports optional fusion: gate/up/bias/GLU (SWIGLU, GEGLU, SWIGLU_OAI) and standalone ADD_ID bias.
 bool ggml_cuda_gp100_mmq_mxfp4_supported(int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
