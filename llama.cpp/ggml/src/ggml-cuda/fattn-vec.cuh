@@ -115,7 +115,12 @@ static __global__ void flash_attn_ext_vec(
     constexpr int V_cols_per_iter   = WARP_SIZE / nthreads_V;
 
     constexpr vec_dot_KQ_t vec_dot_KQ = get_vec_dot_KQ<type_K, D, nthreads_KQ>();
-    constexpr bool Q_q8_1 = type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    constexpr bool gp100_q8_fp16 = (type_K == GGML_TYPE_Q8_0);
+#else
+    constexpr bool gp100_q8_fp16 = false;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    constexpr bool Q_q8_1 = !gp100_q8_fp16 && type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16;
 #ifdef V_DOT2_F32_F16_AVAILABLE
     constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, half,  V_rows_per_thread>();
 #else
@@ -163,10 +168,10 @@ static __global__ void flash_attn_ext_vec(
         KQ_sum[j] = 0.0f;
     }
 
-    // Convert Q to float2 (f16 K) or q8_1 (quantized K) and store in registers:
-    // Only the f16/bf16-K path fills Q_reg; when K is quantized the q8_1 staging below is used
+    // Convert Q to float2 (f16 K), fp16 HFMA2 (GP100 q8_0 K), or q8_1 (quantized K) and store in registers:
+    // Only the f16/bf16-K path fills Q_reg; when K is quantized the q8_1 or GP100 fp16 staging below is used
     // instead, so do not reserve ncols rows of registers that nothing ever writes.
-    constexpr int ncols_Q_reg = Q_q8_1 ? 1 : ncols;
+    constexpr int ncols_Q_reg = (Q_q8_1 || gp100_q8_fp16) ? 1 : ncols;
 #ifdef V_DOT2_F32_F16_AVAILABLE
     half2  Q_reg[ncols_Q_reg][(D/2)/nthreads_KQ]; // Will be initialized completely.
 #else
@@ -187,8 +192,77 @@ static __global__ void flash_attn_ext_vec(
     int    Q_i32[Q_in_smem ? 1 : ncols][Q_nchunk];
     float2  Q_ds[Q_in_smem ? 1 : ncols][Q_nchunk];
 
+    // GP100 (sm_60) fp16 HFMA2 path for Q8_0 K-cache: keeps Q in power-of-2 scaled half2 + fp32 offset
+    // instead of quantizing Q to q8_1 and running emulated dp4a. Keep in shared memory when ncols2 > 1
+    // (mirroring Q_in_smem) so folded GQA kernels do not spill registers under the 128-reg occupancy cap.
+    constexpr bool gp100_q_in_smem = gp100_q8_fp16 && (ncols2 > 1);
+    __shared__ half2 Q_h2_s  [gp100_q_in_smem ? ncols*nthreads_KQ*Q_nchunk*2 : 1];
+    __shared__ float Q_off_s [gp100_q_in_smem ? ncols*nthreads_KQ*Q_nchunk   : 1];
+    __shared__ float Q_post_s[gp100_q_in_smem ? ncols                        : 1];
+
+    half2 Q_h2  [(gp100_q8_fp16 && !gp100_q_in_smem) ? ncols : 1][Q_nchunk][2];
+    float Q_off [(gp100_q8_fp16 && !gp100_q_in_smem) ? ncols : 1][Q_nchunk];
+    float Q_post[(gp100_q8_fp16 && !gp100_q_in_smem) ? ncols : 1];
+
     ggml_cuda_pdl_sync();
-    if constexpr (Q_q8_1) {
+    if constexpr (gp100_q8_fp16) {
+        const int lane_kq = nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ;
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            const bool valid = (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z));
+            const float * Q_f = (const float *) (Q + (j/ncols2)*nb01 + (j%ncols2)*nb02);
+            float qv[Q_nchunk][4];
+            float amax = 0.0f;
+#pragma unroll
+            for (int c = 0; c < Q_nchunk; ++c) {
+                const int k_KQ = c*nthreads_KQ + lane_kq;
+                if (valid) {
+                    qv[c][0] = scale * Q_f[4*k_KQ + 0];
+                    qv[c][1] = scale * Q_f[4*k_KQ + 1];
+                    qv[c][2] = scale * Q_f[4*k_KQ + 2];
+                    qv[c][3] = scale * Q_f[4*k_KQ + 3];
+                } else {
+                    qv[c][0] = qv[c][1] = qv[c][2] = qv[c][3] = 0.0f;
+                }
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(qv[c][0]), fabsf(qv[c][1])), fmaxf(fabsf(qv[c][2]), fabsf(qv[c][3]))));
+            }
+#pragma unroll
+            for (int off = nthreads_KQ / 2; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, off, WARP_SIZE));
+            }
+            int e = 0;
+            if (amax > 0.0f) {
+                frexpf(amax, &e); // amax in [2^(e-1), 2^e)
+            }
+            const int   k_exp = 15 - e; // max |ldexpf(qv, k_exp)| in [2^14, 2^15); 4-elem subnormal dot <= 1.99
+            const float qpost = amax > 0.0f ? ldexpf(1.0f, 24 - k_exp) : 0.0f;
+            if constexpr (gp100_q_in_smem) {
+                if (threadIdx.y == 0 && threadIdx.x < nthreads_KQ) {
+                    if (lane_kq == 0) {
+                        Q_post_s[j] = qpost;
+                    }
+#pragma unroll
+                    for (int c = 0; c < Q_nchunk; ++c) {
+                        const int base = (j*nthreads_KQ + lane_kq)*Q_nchunk + c;
+                        Q_h2_s[2*base + 0] = __floats2half2_rn(ldexpf(qv[c][0], k_exp), ldexpf(qv[c][1], k_exp));
+                        Q_h2_s[2*base + 1] = __floats2half2_rn(ldexpf(qv[c][2], k_exp), ldexpf(qv[c][3], k_exp));
+                        Q_off_s[base]      = -128.0f * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
+                    }
+                }
+            } else {
+                Q_post[j] = qpost;
+#pragma unroll
+                for (int c = 0; c < Q_nchunk; ++c) {
+                    Q_h2[j][c][0] = __floats2half2_rn(ldexpf(qv[c][0], k_exp), ldexpf(qv[c][1], k_exp));
+                    Q_h2[j][c][1] = __floats2half2_rn(ldexpf(qv[c][2], k_exp), ldexpf(qv[c][3], k_exp));
+                    Q_off[j][c]   = -128.0f * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
+                }
+            }
+        }
+        if constexpr (gp100_q_in_smem) {
+            __syncthreads();
+        }
+    } else if constexpr (Q_q8_1) {
 #pragma unroll
         for (int j0 = 0; j0 < ncols; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
@@ -319,30 +393,86 @@ static __global__ void flash_attn_ext_vec(
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
 
+            if constexpr (gp100_q8_fp16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+                // Load and unpack Q8_0 K weights ONCE into subnormal half2, shared across all ncols Q heads.
+                const block_q8_0 * K_q8_0 = (const block_q8_0 *) (K + i_KQ*nb11);
+                const int lane_kq = nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ;
+                half2 k01[Q_nchunk], k23[Q_nchunk];
+                float kd[Q_nchunk];
 #pragma unroll
-            for (int j = 0; j < ncols; ++j) {
-                const int    * Q_i32_j = Q_in_smem
-                    ? &Q_i32_s[(j*nthreads_KQ + (nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ))*Q_nchunk]
-                    : Q_i32[Q_in_smem ? 0 : j];
-                const float2 * Q_ds_j  = Q_in_smem
-                    ? &Q_ds_s [(j*nthreads_KQ + (nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ))*Q_nchunk]
-                    : Q_ds[Q_in_smem ? 0 : j];
-
-                float sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[Q_q8_1 ? 0 : j], Q_i32_j, Q_ds_j);
-                sum = warp_reduce_sum<nthreads_KQ>(sum);
-
-                if (use_logit_softcap) {
-                    sum = logit_softcap*tanhf(sum);
+                for (int c = 0; c < Q_nchunk; ++c) {
+                    const int k_KQ = c*nthreads_KQ + lane_kq;
+                    const int ib   = k_KQ / QI8_0;
+                    const int iqs  = k_KQ % QI8_0;
+                    int v;
+                    ggml_cuda_memcpy_1<sizeof(v), 2>(&v, K_q8_0[ib].qs + 4*iqs);
+                    const uint32_t u  = (uint32_t) v ^ 0x80808080u;
+                    const uint32_t p0 = __byte_perm(u, 0, 0x4140);
+                    const uint32_t p1 = __byte_perm(u, 0, 0x4342);
+                    k01[c] = *(const half2 *) &p0;
+                    k23[c] = *(const half2 *) &p1;
+                    kd[c]  = __half2float(K_q8_0[ib].d);
                 }
 
-                if (mask && (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z))) {
-                    sum += slope*__half2float(maskh[(j/ncols2)*ne11 + i_KQ]);
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    float sum = 0.0f;
+                    const float qpost = gp100_q_in_smem ? Q_post_s[j] : Q_post[gp100_q_in_smem ? 0 : j];
+#pragma unroll
+                    for (int c = 0; c < Q_nchunk; ++c) {
+                        const int base = (j*nthreads_KQ + lane_kq)*Q_nchunk + c;
+                        const half2 q0   = gp100_q_in_smem ? Q_h2_s[2*base + 0] : Q_h2[gp100_q_in_smem ? 0 : j][c][0];
+                        const half2 q1   = gp100_q_in_smem ? Q_h2_s[2*base + 1] : Q_h2[gp100_q_in_smem ? 0 : j][c][1];
+                        const float qoff = gp100_q_in_smem ? Q_off_s[base]      : Q_off[gp100_q_in_smem ? 0 : j][c];
+                        half2 acc = __hmul2(k01[c], q0);
+                        acc = __hfma2(k23[c], q1, acc);
+                        const float s = __half2float(__hadd(__low2half(acc), __high2half(acc)));
+                        sum = fmaf(kd[c], fmaf(s, qpost, qoff), sum);
+                    }
+                    sum = warp_reduce_sum<nthreads_KQ>(sum);
+
+                    if (use_logit_softcap) {
+                        sum = logit_softcap*tanhf(sum);
+                    }
+
+                    if (mask && (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z))) {
+                        sum += slope*__half2float(maskh[(j/ncols2)*ne11 + i_KQ]);
+                    }
+
+                    KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
+
+                    if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
+                        KQ_reg[j] = sum;
+                    }
                 }
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+            } else {
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    const int    * Q_i32_j = Q_in_smem
+                        ? &Q_i32_s[(j*nthreads_KQ + (nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ))*Q_nchunk]
+                        : Q_i32[Q_in_smem ? 0 : j];
+                    const float2 * Q_ds_j  = Q_in_smem
+                        ? &Q_ds_s [(j*nthreads_KQ + (nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ))*Q_nchunk]
+                        : Q_ds[Q_in_smem ? 0 : j];
 
-                KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
+                    float sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[Q_q8_1 ? 0 : j], Q_i32_j, Q_ds_j);
+                    sum = warp_reduce_sum<nthreads_KQ>(sum);
 
-                if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
-                    KQ_reg[j] = sum;
+                    if (use_logit_softcap) {
+                        sum = logit_softcap*tanhf(sum);
+                    }
+
+                    if (mask && (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z))) {
+                        sum += slope*__half2float(maskh[(j/ncols2)*ne11 + i_KQ]);
+                    }
+
+                    KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
+
+                    if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
+                        KQ_reg[j] = sum;
+                    }
                 }
             }
         }

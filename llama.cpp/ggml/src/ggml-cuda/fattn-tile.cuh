@@ -537,6 +537,117 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile_q4_0(
     }
 }
 
+// Direct Q8_0 -> half2 tile loader for GP100 (sm_60): dequantizes Q8_0 K/V straight into
+// shared memory KV_tmp using the exact 0x6400 FP16 bias trick (h * d + (-1152 * d) == q * d),
+// skipping both whole-cache FP16 staging and emulated dp4a in fattn-vec.
+template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
+static __device__ __forceinline__ void flash_attn_tile_load_tile_q8_0(
+        const char * const __restrict__ KV, half2 * const __restrict__ tile_KV,
+        const int stride_KV, const int i_sup, const int k_dim_0) {
+    if constexpr (J == 0) {
+        return;
+    } else {
+        constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
+        constexpr int cpy_ne = cpy_nb / 4; // 2 on Pascal (4 halves = 8 bytes per store)
+        constexpr int NPAIR  = 4;          // 8 int8s = 4 half2s per thread slot (halves blk->d reads)
+        constexpr int VPS    = 2*NPAIR;    // 8 values per slot
+        constexpr int NSLOT  = J / VPS;    // slots per row
+        constexpr int nthr   = nwarps*warp_size;
+
+        static_assert(J % VPS == 0, "bad J");
+        static_assert(QK8_0 % VPS == 0, "bad VPS");
+        static_assert(NPAIR % cpy_ne == 0, "bad cpy_ne");
+        static_assert(QK8_0 == 32, "bad QK8_0");
+
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+        const half2 k1152 = __float2half2_rn(1152.0f);
+
+#pragma unroll
+        for (int w0 = 0; w0 < I*NSLOT; w0 += nthr) {
+            const int w = w0 + tid;
+            if (w0 + nthr <= I*NSLOT || w < I*NSLOT) {
+                const int i = w / NSLOT;
+                const int s = w % NSLOT;
+                const int a = k_dim_0 + s*VPS;
+
+                __align__(16) half2 vals[NPAIR];
+                if (!oob_check || i < i_sup) {
+                    const block_q8_0 * blk = (const block_q8_0 *) (KV + (int64_t) i*stride_KV) + a/QK8_0;
+                    const half2 dh = __half2half2(blk->d);
+                    const uint16_t * qs16 = (const uint16_t *) (blk->qs + (a % QK8_0));
+#pragma unroll
+                    for (int l = 0; l < NPAIR; ++l) {
+                        const uint32_t u = ((uint32_t) qs16[l]) ^ 0x8080u;
+                        const uint32_t b = __byte_perm(u, 0, 0x4140) | 0x64006400u;
+                        half2 h;
+                        memcpy(&h, &b, sizeof(h));
+                        vals[l] = __hmul2(__hsub2(h, k1152), dh);
+                    }
+                } else {
+#pragma unroll
+                    for (int l = 0; l < NPAIR; ++l) {
+                        vals[l] = make_half2(0.0f, 0.0f);
+                    }
+                }
+
+#pragma unroll
+                for (int c = 0; c < NPAIR; c += cpy_ne) {
+                    ggml_cuda_memcpy_1<cpy_ne*sizeof(half2)>(tile_KV + i*(J/2 + J_padding) + s*NPAIR + c, vals + c);
+                }
+            }
+        }
+    }
+}
+
+template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
+static __device__ __forceinline__ void flash_attn_tile_load_tile_q8_0(
+        const char * const __restrict__ KV, float * const __restrict__ tile_KV,
+        const int stride_KV, const int i_sup, const int k_dim_0) {
+    if constexpr (J == 0) {
+        return;
+    } else {
+        constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
+        constexpr int cpy_ne = cpy_nb / 4;
+        constexpr int VPS    = cpy_ne;
+        constexpr int NSLOT  = J / VPS;
+        constexpr int nthr   = nwarps*warp_size;
+
+        static_assert(J % VPS == 0, "bad J");
+        static_assert(QK8_0 % VPS == 0, "bad cpy_ne");
+        static_assert(QK8_0 == 32, "bad QK8_0");
+
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+
+#pragma unroll
+        for (int w0 = 0; w0 < I*NSLOT; w0 += nthr) {
+            const int w = w0 + tid;
+            if (w0 + nthr <= I*NSLOT || w < I*NSLOT) {
+                const int i = w / NSLOT;
+                const int s = w % NSLOT;
+                const int a = k_dim_0 + s*VPS;
+
+                __align__(16) float2 tmp_f2[cpy_ne/2];
+                if (!oob_check || i < i_sup) {
+                    const block_q8_0 * blk = (const block_q8_0 *) (KV + (int64_t) i*stride_KV) + a/QK8_0;
+                    const float d = __half2float(blk->d);
+                    const int m = a % QK8_0;
+#pragma unroll
+                    for (int l = 0; l < cpy_ne/2; ++l) {
+                        tmp_f2[l] = make_float2(blk->qs[m + 2*l + 0]*d, blk->qs[m + 2*l + 1]*d);
+                    }
+                } else {
+#pragma unroll
+                    for (int l = 0; l < cpy_ne/2; ++l) {
+                        tmp_f2[l] = make_float2(0.0f, 0.0f);
+                    }
+                }
+
+                ggml_cuda_memcpy_1<sizeof(tmp_f2)>(tile_KV + i*(J + J_padding) + s*VPS, tmp_f2);
+            }
+        }
+    }
+}
+
 // Same, for the fp32 accumulator tile. A copy here covers cpy_ne == 4 values at a
 // 4-aligned offset, which likewise stays within one nibble half.
 template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
@@ -680,6 +791,10 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
 
     if constexpr (type_K == GGML_TYPE_Q4_0) {
         flash_attn_tile_load_tile_q4_0<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check>
+            ((const char *) (K_h2 + int64_t(k_VKQ_0)*stride_K2), KV_tmp,
+             stride_K2*int(sizeof(half2)), k_VKQ_sup, k_KQ_0);
+    } else if constexpr (type_K == GGML_TYPE_Q8_0) {
+        flash_attn_tile_load_tile_q8_0<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check>
             ((const char *) (K_h2 + int64_t(k_VKQ_0)*stride_K2), KV_tmp,
              stride_K2*int(sizeof(half2)), k_VKQ_sup, k_KQ_0);
     } else {
@@ -910,6 +1025,10 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
         if constexpr (type_V == GGML_TYPE_Q4_0) {
             flash_attn_tile_load_tile_q4_0<warp_size, nwarps, nbatch_V, DV, 0, oob_check>
+                ((const char *) (V_h2 + int64_t(k_VKQ_0 + k0)*stride_V2), KV_tmp,
+                 stride_V2*int(sizeof(half2)), k_VKQ_sup - k0, 0);
+        } else if constexpr (type_V == GGML_TYPE_Q8_0) {
+            flash_attn_tile_load_tile_q8_0<warp_size, nwarps, nbatch_V, DV, 0, oob_check>
                 ((const char *) (V_h2 + int64_t(k_VKQ_0 + k0)*stride_V2), KV_tmp,
                  stride_V2*int(sizeof(half2)), k_VKQ_sup - k0, 0);
         } else {
@@ -1402,6 +1521,43 @@ static bool ggml_cuda_fattn_tile_q4_0_direct(const ggml_tensor * dst) {
     return gqa_ratio % 8 != 0 && gqa_ratio % 6 == 0 && Q->ne[2] % 6 == 0;
 }
 
+// Direct Q8_0 K/V tile dequantization on GP100 (sm_60): reads Q8_0 straight into KV_tmp
+// (half2) using HFMA2 instead of emulated dp4a in fattn-vec or whole-cache FP16 staging.
+// Kill switch: GGML_CUDA_FA_TILE_Q8_0=0.
+static bool ggml_cuda_fattn_tile_q8_0_direct(const ggml_tensor * dst) {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_FA_TILE_Q8_0");
+        return !s || atoi(s) != 0;
+    }();
+    if (!enabled || ggml_cuda_info().devices[ggml_cuda_get_device()].cc != GGML_CUDA_CC_PASCAL) {
+        return false;
+    }
+
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    if (K->type != GGML_TYPE_Q8_0 || V->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (Q->ne[0] != V->ne[0] || (Q->ne[0] != 64 && Q->ne[0] != 128 && Q->ne[0] != 256)) {
+        return false;
+    }
+    if (K->nb[0] != ggml_type_size(GGML_TYPE_Q8_0) || V->nb[0] != ggml_type_size(GGML_TYPE_Q8_0) ||
+        K->nb[1] % sizeof(half2) != 0 || V->nb[1] % sizeof(half2) != 0) {
+        return false;
+    }
+
+    float max_bias = 0.0f, logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    if (!mask || max_bias != 0.0f || logit_softcap != 0.0f || K->ne[1] % FATTN_KQ_STRIDE != 0) {
+        return false;
+    }
+    return K->ne[2] > 0 && Q->ne[2] % K->ne[2] == 0;
+}
+
 template <int DKQ, int DV, int ncols2, bool use_logit_softcap>
 static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
@@ -1423,6 +1579,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
         // A q4_0 cache is dequantized straight into the shared tile, so launch_fattn must not
         // also convert the whole cache to f16 (need_f16_K/V = false below).
         const bool kv_q4_0 = ggml_cuda_fattn_tile_q4_0_direct(dst);
+        const bool kv_q8_0 = !kv_q4_0 && ggml_cuda_fattn_tile_q8_0_direct(dst);
         GGML_UNUSED(K);
         GGML_UNUSED(V);
 
@@ -1436,6 +1593,18 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
                     use_logit_softcap, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>;                                \
                 launch_fattn<DV, cols_per_block/ncols2, ncols2>                                        \
                     (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, warp_size); \
+            } else if constexpr (!use_logit_softcap) {                                                 \
+                if (kv_q8_0) {                                                                         \
+                    fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, \
+                        false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>;                                        \
+                    launch_fattn<DV, cols_per_block/ncols2, ncols2>                                    \
+                        (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, warp_size); \
+                    return;                                                                            \
+                }                                                                                      \
+                fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2,   \
+                    use_logit_softcap>;                                                                \
+                launch_fattn<DV, cols_per_block/ncols2, ncols2>                                        \
+                    (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, warp_size); \
             } else {                                                                                   \
                 fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2,   \
                     use_logit_softcap>;                                                                \
@@ -1475,66 +1644,61 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     }
 #endif // GGML_USE_HIP
 
+    const bool kv_q8_0 = !use_logit_softcap && (DKQ == DV) && (DKQ == 64 || DKQ == 128 || DKQ == 256) &&
+                         ggml_cuda_fattn_tile_q8_0_direct(dst);
+
+#define GGML_CUDA_LAUNCH_TILE_STD(cols_per_block_)                                                     \
+    do {                                                                                               \
+        constexpr int cols_per_block = cols_per_block_;                                                \
+        const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size; \
+        const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);         \
+        if constexpr (!use_logit_softcap && DKQ == DV && (DKQ == 64 || DKQ == 128 || DKQ == 256)) {    \
+            if (kv_q8_0) {                                                                             \
+                fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2,   \
+                    false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>;                                            \
+                launch_fattn<DV, cols_per_block/ncols2, ncols2>                                        \
+                    (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, false, false, false, warp_size); \
+                return;                                                                                \
+            }                                                                                          \
+        }                                                                                              \
+        fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap>; \
+        launch_fattn<DV, cols_per_block/ncols2, ncols2>                                                \
+            (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, warp_size);  \
+        return;                                                                                        \
+    } while (0)
+
 #ifndef GGML_USE_HIP
     if constexpr (DKQ <= 256 && ncols2 != 6)
 #endif // GGML_USE_HIP
     {
         if (Q->ne[1] > 16/ncols2) {
-            constexpr int cols_per_block = 32;
-            const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-            const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
-            fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap>;
-            launch_fattn<DV, cols_per_block/ncols2, ncols2>
-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, warp_size);
-            return;
+            GGML_CUDA_LAUNCH_TILE_STD(32);
         }
     }
 
     if constexpr (ncols2 != 6 && ncols2 <= 16) {
         if (Q->ne[1] > 8/ncols2) {
-            constexpr int cols_per_block = 16;
-            const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-            const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
-            fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap>;
-            launch_fattn<DV, cols_per_block/ncols2, ncols2>
-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, warp_size);
-            return;
+            GGML_CUDA_LAUNCH_TILE_STD(16);
         }
     }
 
     if constexpr (ncols2 != 6 && ncols2 <= 8) {
         if (Q->ne[1] > 4/ncols2) {
-            constexpr int cols_per_block = 8;
-            const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-            const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
-            fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap>;
-            launch_fattn<DV, cols_per_block/ncols2, ncols2>
-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, warp_size);
-            return;
+            GGML_CUDA_LAUNCH_TILE_STD(8);
         }
     }
 
     if constexpr (ncols2 != 6 && ncols2 <= 4) {
         if (Q->ne[1] > 2/ncols2) {
-            constexpr int cols_per_block = 4;
-            const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-            const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
-            fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap>;
-            launch_fattn<DV, cols_per_block/ncols2, ncols2>
-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, warp_size);
-            return;
+            GGML_CUDA_LAUNCH_TILE_STD(4);
         }
     }
 
     if constexpr (ncols2 != 6 && ncols2 <= 2) {
-        constexpr int cols_per_block = 2;
-        const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
-        const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
-        fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap>;
-        launch_fattn<DV, cols_per_block/ncols2, ncols2>
-            (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, warp_size);
-        return;
+        GGML_CUDA_LAUNCH_TILE_STD(2);
     }
+
+#undef GGML_CUDA_LAUNCH_TILE_STD
 
     GGML_ABORT("fatal error");
 }
@@ -1617,7 +1781,8 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
             // ~1.5k KV 82.9 vs 86.4, 32k KV 74.3 vs 76.0, 98k KV 61.9 vs 60.5. A q4_0 cache keeps the fold
             // (its direct-dequant loads exist only there).
             const bool short_batch = Q->ne[1] >= 2 && Q->ne[1] <= 4 && K->ne[1] < 65536 &&
-                                     K->type != GGML_TYPE_Q4_0 && dst->src[2]->type != GGML_TYPE_Q4_0;
+                                     K->type != GGML_TYPE_Q4_0 && dst->src[2]->type != GGML_TYPE_Q4_0 &&
+                                     !(K->type == GGML_TYPE_Q8_0 && dst->src[2]->type == GGML_TYPE_Q8_0);
             if (use_gqa_opt && gqa_ratio % 6 == 0 && !short_batch &&
                 ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_PASCAL) {
                 launch_fattn_tile_switch_ncols1<DKQ, DV, 6, use_logit_softcap>(ctx, dst);
