@@ -128,34 +128,110 @@ static __global__ void fattn_gemm_softmax(
     // causal mask that is every chunk but the last, which is worth ~7% of the op at 65536 context.
     const half * mh = (float) (nkv_off + nkv_c) > mask_first[t] ? mask + (int64_t) t*s_mask + nkv_off : nullptr;
 
-    __shared__ float red[block_size/WARP_SIZE];
+    __shared__ float red_max[block_size/WARP_SIZE];
+    __shared__ float red_sum[block_size/WARP_SIZE];
 
     // pass 1: row max of (4*S + mask); Q already carried scale*0.25 into the GEMM
+    // When nkv_c <= 8*block_size (always true for chunk == 2048, block_size == 256),
+    // cache the loaded logits in registers so pass 2 avoids re-reading S and mask from HBM2.
+    // For T == half with 8-element alignment, vectorize S/mask loads and P stores to 16-byte uint4.
+    float vals[8];
+    const bool cached = nkv_c <= 8 * block_size;
+    const bool vec8   = std::is_same_v<T, half> && cached && (nkv_c & 7) == 0 &&
+                        ((((uintptr_t) Sh) | ((uintptr_t) Ph)) & 15) == 0;
+    const int j_vec8  = tid * 8;
     float vmax = -FLT_MAX/2.0f;
-    for (int j = tid; j < nkv_c; j += block_size) {
-        float v = 4.0f*fattn_gemm_to_f(Sh[j]);
-        if (mh) {
-            v += __half2float(mh[j]);
+    if constexpr (std::is_same_v<T, half>) {
+        if (vec8) {
+            if (j_vec8 < nkv_c) {
+                const uint4 s8 = reinterpret_cast<const uint4 *>(Sh)[tid];
+                const half2 * sh2 = reinterpret_cast<const half2 *>(&s8);
+                uint4 m8;
+                const half2 * mh2 = nullptr;
+                const bool mh_aligned = mh != nullptr && (((uintptr_t) mh) & 15) == 0;
+                if (mh_aligned) {
+                    m8  = reinterpret_cast<const uint4 *>(mh)[tid];
+                    mh2 = reinterpret_cast<const half2 *>(&m8);
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 sf = __half22float2(sh2[i]);
+                    float v0 = 4.0f * sf.x;
+                    float v1 = 4.0f * sf.y;
+                    if (mh_aligned) {
+                        const float2 mf = __half22float2(mh2[i]);
+                        v0 += mf.x;
+                        v1 += mf.y;
+                    } else if (mh) {
+                        v0 += __half2float(mh[j_vec8 + 2*i]);
+                        v1 += __half2float(mh[j_vec8 + 2*i + 1]);
+                    }
+                    vals[2*i]     = v0;
+                    vals[2*i + 1] = v1;
+                    vmax = fmaxf(vmax, fmaxf(v0, v1) + FATTN_KQ_MAX_OFFSET);
+                }
+            }
+        } else if (cached) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int j = tid + k * block_size;
+                if (j < nkv_c) {
+                    float v = 4.0f*fattn_gemm_to_f(Sh[j]);
+                    if (mh) {
+                        v += __half2float(mh[j]);
+                    }
+                    vals[k] = v;
+                    vmax = fmaxf(vmax, v + FATTN_KQ_MAX_OFFSET);
+                }
+            }
+        } else {
+            for (int j = tid; j < nkv_c; j += block_size) {
+                float v = 4.0f*fattn_gemm_to_f(Sh[j]);
+                if (mh) {
+                    v += __half2float(mh[j]);
+                }
+                vmax = fmaxf(vmax, v + FATTN_KQ_MAX_OFFSET);
+            }
         }
-        // + FATTN_KQ_MAX_OFFSET, as upstream does in tile (:816), vec (:342) and mma
-        // (:723/:800): it raises the running max by 3*ln2 so every probability comes out
-        // <= 1/8, giving the f16 probabilities and the f16 PV accumulator 3 bits of headroom.
-        // Cancels exactly in the final divide by the row sum.
-        vmax = fmaxf(vmax, v + FATTN_KQ_MAX_OFFSET);
+    } else if (cached) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int j = tid + k * block_size;
+            if (j < nkv_c) {
+                float v = 4.0f*fattn_gemm_to_f(Sh[j]);
+                if (mh) {
+                    v += __half2float(mh[j]);
+                }
+                vals[k] = v;
+                vmax = fmaxf(vmax, v + FATTN_KQ_MAX_OFFSET);
+            }
+        }
+    } else {
+        for (int j = tid; j < nkv_c; j += block_size) {
+            float v = 4.0f*fattn_gemm_to_f(Sh[j]);
+            if (mh) {
+                v += __half2float(mh[j]);
+            }
+            // + FATTN_KQ_MAX_OFFSET, as upstream does in tile (:816), vec (:342) and mma
+            // (:723/:800): it raises the running max by 3*ln2 so every probability comes out
+            // <= 1/8, giving the f16 probabilities and the f16 PV accumulator 3 bits of headroom.
+            // Cancels exactly in the final divide by the row sum.
+            vmax = fmaxf(vmax, v + FATTN_KQ_MAX_OFFSET);
+        }
     }
     vmax = warp_reduce_max(vmax);
     if (block_size > WARP_SIZE) {
         if (tid % WARP_SIZE == 0) {
-            red[tid/WARP_SIZE] = vmax;
+            red_max[tid/WARP_SIZE] = vmax;
         }
         __syncthreads();
-        vmax = tid < block_size/WARP_SIZE ? red[tid] : -FLT_MAX/2.0f;
+        vmax = tid < block_size/WARP_SIZE ? red_max[tid] : -FLT_MAX/2.0f;
         vmax = warp_reduce_max(vmax);
         if (tid == 0) {
-            red[0] = vmax;
+            red_max[0] = vmax;
         }
         __syncthreads();
-        vmax = red[0];
+        vmax = red_max[0];
     }
 
     const float m_old = m_state[h*nt + t];
@@ -166,28 +242,79 @@ static __global__ void fattn_gemm_softmax(
 
     // pass 2: P = exp(v - m_new), and its row sum
     float sum = 0.0f;
-    for (int j = tid; j < nkv_c; j += block_size) {
-        float v = 4.0f*fattn_gemm_to_f(Sh[j]);
-        if (mh) {
-            v += __half2float(mh[j]);
+    if constexpr (std::is_same_v<T, half>) {
+        if (vec8) {
+            if (j_vec8 < nkv_c) {
+                uint4 p8;
+                half2 * ph2 = reinterpret_cast<half2 *>(&p8);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float v0 = vals[2*i];
+                    const float v1 = vals[2*i + 1];
+                    const float p0 = (v0 <= -FLT_MAX/4.0f || m_new <= -FLT_MAX/4.0f) ? 0.0f : expf(v0 - m_new);
+                    const float p1 = (v1 <= -FLT_MAX/4.0f || m_new <= -FLT_MAX/4.0f) ? 0.0f : expf(v1 - m_new);
+                    sum += p0 + p1;
+                    ph2[i] = __floats2half2_rn(p0, p1);
+                }
+                reinterpret_cast<uint4 *>(Ph)[tid] = p8;
+            }
+        } else if (cached) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int j = tid + k * block_size;
+                if (j < nkv_c) {
+                    const float v = vals[k];
+                    const float p = (v <= -FLT_MAX/4.0f || m_new <= -FLT_MAX/4.0f) ? 0.0f : expf(v - m_new);
+                    Ph[j] = fattn_gemm_store<T>(p);
+                    sum += p;
+                }
+            }
+        } else {
+            for (int j = tid; j < nkv_c; j += block_size) {
+                float v = 4.0f*fattn_gemm_to_f(Sh[j]);
+                if (mh) {
+                    v += __half2float(mh[j]);
+                }
+                const float p = (v <= -FLT_MAX/4.0f || m_new <= -FLT_MAX/4.0f) ? 0.0f : expf(v - m_new);
+                Ph[j] = fattn_gemm_store<T>(p);
+                sum += p;
+            }
         }
-        const float p = (v <= -FLT_MAX/4.0f || m_new <= -FLT_MAX/4.0f) ? 0.0f : expf(v - m_new);
-        Ph[j] = fattn_gemm_store<T>(p);
-        sum += p;
+    } else if (cached) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int j = tid + k * block_size;
+            if (j < nkv_c) {
+                const float v = vals[k];
+                const float p = (v <= -FLT_MAX/4.0f || m_new <= -FLT_MAX/4.0f) ? 0.0f : expf(v - m_new);
+                Ph[j] = fattn_gemm_store<T>(p);
+                sum += p;
+            }
+        }
+    } else {
+        for (int j = tid; j < nkv_c; j += block_size) {
+            float v = 4.0f*fattn_gemm_to_f(Sh[j]);
+            if (mh) {
+                v += __half2float(mh[j]);
+            }
+            const float p = (v <= -FLT_MAX/4.0f || m_new <= -FLT_MAX/4.0f) ? 0.0f : expf(v - m_new);
+            Ph[j] = fattn_gemm_store<T>(p);
+            sum += p;
+        }
     }
     sum = warp_reduce_sum(sum);
     if (block_size > WARP_SIZE) {
         if (tid % WARP_SIZE == 0) {
-            red[tid/WARP_SIZE] = sum;
+            red_sum[tid/WARP_SIZE] = sum;
         }
         __syncthreads();
-        sum = tid < block_size/WARP_SIZE ? red[tid] : 0.0f;
+        sum = tid < block_size/WARP_SIZE ? red_sum[tid] : 0.0f;
         sum = warp_reduce_sum(sum);
         if (tid == 0) {
-            red[0] = sum;
+            red_sum[0] = sum;
         }
         __syncthreads();
-        sum = red[0];
+        sum = red_sum[0];
     }
 
     if (tid == 0) {
@@ -280,16 +407,68 @@ static __global__ void fattn_gemm_accum_O(
     }
 }
 
+// Transposed O_T layout [nt*gqa x DV] (column-major) used when DV < 128 in fp16 mode:
+// computing Otmp_T = P^T V^T gives M = nt*gqa, N = DV, avoiding the 50% wasted M-tile
+// height of cuBLAS maxwell_hgemm_128x64_nn when M = DV = 64 (+37% PV throughput).
+static __global__ void fattn_gemm_accum_O_T(
+        const float * __restrict__ O_in, float * __restrict__ O_out, const half * __restrict__ Otmp,
+        const float * __restrict__ corr,
+        const int64_t M) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t d   = blockIdx.y;
+    if (idx < M) {
+        const int64_t off = d * M + idx;
+        O_out[off] = O_in[off] * corr[idx] + __half2float(Otmp[off]);
+    }
+}
+
+static __global__ void fattn_gemm_finalize_T(
+        const float * __restrict__ O, const float * __restrict__ m_state,
+        const float * __restrict__ l_state, const float * __restrict__ sinks,
+        float * __restrict__ dst,
+        const int DV, const int nt, const int gqa, const int head0,
+        const int64_t dst_s1, const int64_t dst_s2) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    const int64_t M   = (int64_t) nt * gqa;
+    const int64_t idx = (int64_t) h * nt + t;
+    float l = l_state[idx];
+    float scale_O = 1.0f;
+    if (sinks) {
+        const float m = m_state[idx];
+        const float s = sinks[head0 + h];
+        const float m_new = fmaxf(m, s);
+        const float m_scale = m <= -FLT_MAX/4.0f ? 0.0f : expf(m - m_new);
+        l = l*m_scale + expf(s - m_new);
+        scale_O = m_scale;
+    }
+    const float inv = l > 0.0f ? scale_O/l : 0.0f;
+    float * dh = dst + (int64_t) t*dst_s2 + (int64_t)(head0 + h)*dst_s1;
+    for (int d = threadIdx.x; d < DV; d += blockDim.x) {
+        dh[d] = O[(int64_t) d * M + idx] * inv;
+    }
+}
+
 // dst[d, h, t] = O[d, t, h] / l[t, h]  -- note dst is permuted: [DV, n_head, n_tokens, n_seq]
 static __global__ void fattn_gemm_finalize(
-        const float * __restrict__ O, const float * __restrict__ l_state,
+        const float * __restrict__ O, const float * __restrict__ m_state,
+        const float * __restrict__ l_state, const float * __restrict__ sinks,
         float * __restrict__ dst,
         const int DV, const int nt, const int nh, const int head0,
         const int64_t dst_s1, const int64_t dst_s2) {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
-    const float l = l_state[h*nt + t];
-    const float inv = l > 0.0f ? 1.0f/l : 0.0f;
+    float l = l_state[h*nt + t];
+    float scale_O = 1.0f;
+    if (sinks) {
+        const float m = m_state[h*nt + t];
+        const float s = sinks[head0 + h];
+        const float m_new = fmaxf(m, s);
+        const float m_scale = m <= -FLT_MAX/4.0f ? 0.0f : expf(m - m_new);
+        l = l*m_scale + expf(s - m_new);
+        scale_O = m_scale;
+    }
+    const float inv = l > 0.0f ? scale_O/l : 0.0f;
     const float * Oh = O + ((int64_t) h*nt + t)*DV;
     float * dh = dst + (int64_t) t*dst_s2 + (int64_t)(head0 + h)*dst_s1;
     for (int d = threadIdx.x; d < DV; d += blockDim.x) {
@@ -326,7 +505,10 @@ bool ggml_cuda_flash_attn_ext_gemm_supported(const ggml_tensor * dst) {
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
 
-    if (!mask || sinks) {
+    if (!mask) {
+        return false;
+    }
+    if (sinks && (sinks->type != GGML_TYPE_F32 || sinks->nb[0] != sizeof(float) || sinks->ne[0] != Q->ne[2])) {
         return false;
     }
     if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
@@ -376,6 +558,11 @@ bool ggml_cuda_flash_attn_ext_gemm_supported(const ggml_tensor * dst) {
             return false;
         }
     }
+    // PREC=32 is slower than flash_attn_tile for small head dims (e.g. D=64) because S/P traffic
+    // dominates when attention FLOPs per element are 4x smaller than at D=256.
+    if (K->ne[0] < 128 && ggml_cuda_fa_gemm_prec32()) {
+        return false;
+    }
     // PREC=32 reads V as fp32: in place for F32, otherwise it needs a strided fp32 dequantizer.
     // Decline rather than reach the GGML_ASSERT in the kernel.
     if (ggml_cuda_fa_gemm_prec32() && V->type != GGML_TYPE_F32 && ggml_get_to_fp32_nc_cuda(V->type) == nullptr) {
@@ -385,10 +572,11 @@ bool ggml_cuda_flash_attn_ext_gemm_supported(const ggml_tensor * dst) {
 }
 
 void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * Q    = dst->src[0];
-    const ggml_tensor * K    = dst->src[1];
-    const ggml_tensor * V    = dst->src[2];
-    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * Q     = dst->src[0];
+    const ggml_tensor * K     = dst->src[1];
+    const ggml_tensor * V     = dst->src[2];
+    const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
 
     const int64_t D   = K->ne[0];
     const int64_t DV  = V->ne[0];
@@ -412,6 +600,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int64_t chunk = 2048;
 
     const bool prec32 = ggml_cuda_fa_gemm_prec32();
+    const bool pv_transposed = !prec32 && DV < 128;
 
     ggml_cuda_pool & pool = ctx.pool();
     // ORDER MATTERS: the VMM pool requires frees in exact reverse order of allocations, and
@@ -625,6 +814,21 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                         &beta,
                         Otmp32.ptr, CUDA_R_32F, DV,
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                } else if (pv_transposed) {
+                    // For DV < 128 (e.g. D=64 on gpt-oss), NN (M=DV, N=nt*gqa) wastes half of
+                    // maxwell_hgemm_128x64_nn's M-tile height. Transposing to TT (M=nt*gqa, N=DV)
+                    // fits the 64-col tile cleanly (+37% PV throughput: 6.7 -> 9.3 TFLOPS).
+                    const half alpha = __float2half(1.0f);
+                    const half beta  = __float2half(0.0f);
+                    CUBLAS_CHECK(cublasGemmEx(
+                        cublas, CUBLAS_OP_T, CUBLAS_OP_T,
+                        nt*gqa, DV, nkv_c,
+                        &alpha,
+                        P.ptr,    CUDA_R_16F, nkv_c,
+                        Vmat,     CUDA_R_16F, ldV,
+                        &beta,
+                        Otmp.ptr, CUDA_R_16F, nt*gqa,
+                        CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT));
                 } else {
                     // ALGO4, not DEFAULT. cuBLAS's fp16 GEMM kernels on Pascal come in two
                     // accuracy families: ALGO4-6 accumulate in blocks, ALGO1-3 in long fp16
@@ -658,10 +862,15 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                 }
 
                 {
-                    dim3 grid(nt, gqa, 1);
                     if (prec32) {
+                        dim3 grid(nt, gqa, 1);
                         fattn_gemm_accum_O<float><<<grid, 256, 0, stream>>>(O_cur, O_nxt, Otmp32.ptr, corr.ptr, DV, nt);
+                    } else if (pv_transposed) {
+                        const int64_t M = nt*gqa;
+                        dim3 grid((M + 255)/256, DV, 1);
+                        fattn_gemm_accum_O_T<<<grid, 256, 0, stream>>>(O_cur, O_nxt, Otmp.ptr, corr.ptr, M);
                     } else {
+                        dim3 grid(nt, gqa, 1);
                         fattn_gemm_accum_O<half><<<grid, 256, 0, stream>>>(O_cur, O_nxt, Otmp.ptr, corr.ptr, DV, nt);
                     }
                     CUDA_CHECK(cudaGetLastError());
@@ -671,9 +880,17 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
 
             {
                 dim3 grid(nt, gqa, 1);
-                fattn_gemm_finalize<<<grid, 256, 0, stream>>>(
-                    O_cur, l_state.ptr, (float *) dst->data + s*(dst->nb[3]/sizeof(float)),
-                    DV, nt, nh, head0, dst_s1, dst_s2);
+                if (pv_transposed) {
+                    fattn_gemm_finalize_T<<<grid, std::min<int>(256, (int) GGML_PAD(DV, 32)), 0, stream>>>(
+                        O_cur, m_state.ptr, l_state.ptr, sinks ? (const float *) sinks->data : nullptr,
+                        (float *) dst->data + s*(dst->nb[3]/sizeof(float)),
+                        DV, nt, gqa, head0, dst_s1, dst_s2);
+                } else {
+                    fattn_gemm_finalize<<<grid, 256, 0, stream>>>(
+                        O_cur, m_state.ptr, l_state.ptr, sinks ? (const float *) sinks->data : nullptr,
+                        (float *) dst->data + s*(dst->nb[3]/sizeof(float)),
+                        DV, nt, nh, head0, dst_s1, dst_s2);
+                }
                 CUDA_CHECK(cudaGetLastError());
             }
         }
