@@ -1,31 +1,30 @@
-# Fork extensions (`patches/0021`–`0026`): MXFP4 MoE, `gpt-oss:20B`, and GP100 FlashAttention
+# Fork extensions (`patches/0021`–`0027`): MXFP4 MoE, `gpt-oss:20B`, and GP100 FlashAttention
 
-This fork (`Ninnamon12/p100-llama-cpp`) builds on upstream [`qr0n/p100-llama-cpp`](https://github.com/qr0n/p100-llama-cpp) (`b10660` + `patches/0001`–`0020`) with six additional `sm_60` patches (`0021`–`0026`). All measurements below were taken on a single **Tesla P100-PCIE-16GB** (PCIe 3.0 x4, CUDA 12.4.1, driver `580.196.07`, Ubuntu 26.04.1 LTS) running **`gpt-oss:20B` MXFP4** (`24` layers, `D=DV=64`, `64` Q / `8` KV heads, `32` experts top-4, `K=2880`, 12 SWA-128 + 12 full-attention layers with `attn_sinks`, `201,088`-vocab `Q8_0` `output.weight`).
+This fork (`Ninnamon12/p100-llama-cpp`) builds on upstream [`qr0n/p100-llama-cpp`](https://github.com/qr0n/p100-llama-cpp) (`b10660` + `patches/0001`–`0020`) with seven additional `sm_60` patches (`0021`–`0027`). All measurements below were taken on a single **Tesla P100-PCIE-16GB** (PCIe 3.0 x4, CUDA 12.4.1, driver `580.196.07`, Ubuntu 26.04.1 LTS) running **`gpt-oss:20B` MXFP4** (`24` layers, `D=DV=64`, `64` Q / `8` KV heads, `32` experts top-4, `K=2880`, 12 SWA-128 + 12 full-attention layers with `attn_sinks`, `201,088`-vocab `Q8_0` `output.weight`).
 
 ---
 
-## End-to-end summary (`0020` baseline → `0026` live)
+## End-to-end summary (`0020` baseline → `0027` live)
 
-| Metric (`gpt-oss-20b-MXFP4.gguf`, `-fa 1 -ctk f16 -ctv f16`) | `0001`–`0020` baseline | With `0021`–`0026` | Gain |
+| Metric (`gpt-oss-20b-MXFP4.gguf`, `-fa 1 -ctk f16 -ctv f16`) | `0001`–`0020` baseline | With `0021`–`0027` | Gain |
 |---|---:|---:|---:|
-| `llama-bench pp2048 @ d0` (`-ub 512 → 2048`) | `503.6 t/s` | **`1,529.9 t/s`** | **3.04×** |
+| `llama-bench pp2048 @ d0` (`-ub 512 → 2048`) | `503.6 t/s` | **`1,529.5 t/s`** | **3.04×** |
 | `llama-bench pp2048 @ d4096` (`-ub 2048`, `0024 → 0025`) | `1,193.1 t/s` (`0024`) | **`1,277.3 t/s`** | **+7.1%** (2.73× vs `0020`) |
 | `llama-bench pp2048 @ d16384` (`-ub 2048`, `0024 → 0025`) | `756.7 t/s` (`0024`) | **`893.2 t/s`** | **+18.0%** |
 | `llama-bench pp2048 @ d32768` (`-ub 2048`, `0024 → 0025`) | `504.1 t/s` (`0024`) | **`625.3 t/s`** | **+24.1%** |
 | `llama-bench pp2048 @ d65536` (`-ub 2048`, `0024 → 0025`) | `302.4 t/s` (`0024`) | **`401.7 t/s`** | **+32.9%** |
-| `llama-bench tg128 @ d0` | `79.1 t/s` | **`107.6 t/s`** | **+36.0%** |
-| `llama-bench tg128 @ d4096` | — | **`103.3 t/s`** | — |
-| `q8_0/q8_0` KV `tg128 @ d0` (`0025 → 0026`) | `78.4 t/s` | **`103.7 t/s`** | **+32.3%** |
-| `q8_0/q8_0` KV `tg128 @ d32768` (`0025 → 0026`) | `56.1 t/s` | **`83.4 t/s`** | **+48.6%** |
-| `q8_0/q8_0` KV `tg128 @ d65536` (`0025 → 0026`) | `43.4 t/s` | **`70.7 t/s`** | **+63.1%** |
-| Live `llama-server` free-form decode (`131k` ctx, 2 slots) | `77.8 t/s` | **`102.7–104.3 t/s`** | **+33%** |
-| Live `llama-server` config/JSON edit (`ngram-simple n=7, m=7`) | `~78 t/s` | **`110–122 t/s`** | **+41–56%** |
+| `llama-bench tg128 @ d0` | `79.1 t/s` | **`135.13 t/s`** | **+70.8%** (+25.6% over `0026`) |
+| `llama-bench tg128 @ d4096` (`0026 → 0027`) | `103.3 t/s` (`0026`) | **`129.17 t/s`** | **+25.0%** |
+| `llama-bench tg128 @ d16384` (`0026 → 0027`) | `96.4 t/s` (`0026`) | **`118.56 t/s`** | **+23.0%** |
+| `llama-bench tg128 @ d32768` (`0026 → 0027`) | `89.1 t/s` (`0026`) | **`107.69 t/s`** | **+20.9%** |
+| `q8_0/q8_0` KV `tg128 @ d0` (`0025 → 0027`) | `78.4 t/s` (`0025`) | **`129.49 t/s`** | **+65.2%** (+24.9% over `0026`) |
+| `q8_0/q8_0` KV `tg128 @ d32768` (`0025 → 0027`) | `56.1 t/s` (`0025`) | **`99.70 t/s`** | **+77.7%** (+19.6% over `0026`) |
 
-All new device paths are guarded to `sm_60` (`GGML_CUDA_CC_PASCAL`) and carry runtime kill switches. `tools/verify-source.sh` passes (`OK: llama.cpp/ == b10660 + 26 patches`).
+All new device paths are guarded to `sm_60` (`GGML_CUDA_CC_PASCAL`) and carry runtime kill switches. `tools/verify-source.sh` passes (`OK: llama.cpp/ == b10660 + 27 patches`).
 
 ---
 
-## What worked (patches `0021`–`0026`)
+## What worked (patches `0021`–`0027`)
 
 ### `0021` — Relax `Q8_0`/`IQ4_NL` MMVQ and `RMSNorm` to `K % 32 == 0`
 Models whose hidden size is a multiple of 32 but not `QK_K = 256` (such as `gpt-oss:20B` with `K = 2880`, where `Q8_0` rows are `3060` bytes = 4-byte aligned) previously bypassed `gp100_mmvq_b32` and `gp100_rms_norm_mul`.
@@ -86,6 +85,23 @@ Eliminates the GP100 emulated-`dp4a` cliff for `q8_0` KV caches (historically `-
   - `test-backend-ops FLASH_ATTN_EXT (type_K=q8_0)`: **`361/361` passed**; `-c 8192` PPL `206.10 ± 7.41` (`0 NaNs`).
 - **Trade-off:** When `f16` KV fits in VRAM (as on 16 GB P100 at `131k` ctx / `parallel=2`), `f16` stays ~`3.6–8%` faster on decode; when you need the extra **`~1.44 GiB` VRAM** (for `--parallel 3–4`, `262k` context, or larger models), `0026` makes `q8_0/q8_0` viable with almost no prefill loss and a minor decode delta.
 - **Kill switch:** `GGML_CUDA_FA_TILE_Q8_0=0`.
+
+### `0027` — Direct `E2M1 -> FP16` MXFP4 MMVQ, direct-`LDS` `b32`, and 56-SM wave tuning
+A post-`0026` `nvprof` decode audit revealed that `gp100_mmvq_mxfp4` accounted for **50% of decode** (`4.49 ms/tok`) at only `262–294 GB/s` (vs `577 GB/s` on `Q8_0` `output.weight`), and `cuobjdump -sass` exposed four root causes:
+- **Direct IEEE-754 `E2M1 -> FP16` bit-shift unpack:** Every MXFP4 nibble `[s, e1, e0, m0]` maps bit-exact to FP16 high byte `(s<<7) | (e1<<3) | (e0<<2) | (m0<<1)` with low byte `0x00` (= exact `w * 2^-14`, including subnormal `0.5` and signed zeros). Replaces the `+12`-shifted `3× PRMT` LUT (`18 → 11` instructions per 8 weights via `2× LOP3.0xF8 + 4× PRMT`, zero LUT registers, zero `-12*sc.y` bias subtraction, and **5.2×–7.9× lower NMSE vs FP64**). Folds `2^-10` into `scx` once outside the row loop so `ggml_cuda_e8m0_to_fp32(e)` keeps full normal FP32 range under `-ftz=true`.
+- **Eliminates `nvcc` 64-bit address rematerialization inside `LDG` branches:** Previously `nvcc` sank `(int64_t)row_idx * stride_row_bytes` and `vec_y * nb` into all 8 conditional `LDG` branches (`245 XMAD` in `down_proj`, `230 XMAD` in `gate+up`, `24–50 SYNC`). Computing one `row0` base offset, stepping rows in 32-bit, pinning `gp`/`y`/`ys`, using clamped unconditional `v0` loads, and hoisting epilogue pointers/router weights cut `XMAD` by **67%** (`245 → 82` / `230 → 75`) and total instructions by **38–45%** (`1,139 → 709` / `1,535 → 837`).
+- **Restores pure 32-bit `LDS` in `gp100_mmvq_mxfp4` and `gp100_mmvq_b32`:** Casting `&stage[warp][r][0]` through `uintptr_t` lost the `__shared__` address space and emitted `20` (`MXFP4`) and `44` (`Q8_0`) generic 64-bit `LD.E` + `LEA.HI.X` instructions. Direct integer indexing removes all generic `LD.E` (`0` remaining) and drops `Q8_0 R=4` registers from `113 → 96–97` (`0` stack spills).
+- **56-SM GP100 wave tuning:** Uses `NW=2` (64 threads) for `KS=1` `gp100_mmvq_mxfp4`, and in `Q8_0` `gp100_mmvq_b32`, `R=2, KS=1` for `2048 <= nrows <= 3360` (eliminating the 12-block 2nd-wave tail on 2880-row `attn_o`) and `R=2, KS=2` for `256 <= nrows < 2048` (512-row `attn_k/v`).
+- **Measured (`gpt-oss-20b-MXFP4`, `-ngl 99 -fa 1 -b 2048 -ub 2048`):**
+  - `f16/f16` `tg128 @ d0`: `107.6 → 135.13 ± 0.02 t/s` (**+25.6%**, `-1.89 ms/tok`)
+  - `f16/f16` `tg128 @ d4096`: `103.3 → 129.17 ± 1.62 t/s` (**+25.0%**)
+  - `f16/f16` `tg128 @ d16384`: `96.4 → 118.56 ± 1.35 t/s` (**+23.0%**)
+  - `f16/f16` `tg128 @ d32768`: `89.1 → 107.69 ± 1.15 t/s` (**+20.9%** — faster at 32k context than `0026` was at 0 context)
+  - `q8_0/q8_0` `tg128 @ d0`: `103.7 → 129.49 ± 0.04 t/s` (**+24.9%**); `@ d32768`: `83.4 → 99.70 ± 1.36 t/s` (**+19.6%**)
+  - `f16/f16` `pp2048 @ d0`: **`1,529.50 ± 1.09 t/s`** (unchanged)
+  - `nvprof tg64 @ d0`: `gate+up` `120.0 → 77.7 µs` (`294 → 454 GB/s`, **1.54×**), `down_proj` `67.2 → 43.8 µs` (`262 → 402 GB/s`, **1.53×**), `attn_q`/`attn_o` `34.3 → 28.7 / 27.9 µs` (`365 → 436 / 450 GB/s`, **1.21×**), `attn_k`/`attn_v` `8.96 → 7.11 µs` (`175 → 221 GB/s`, **1.26×**), `output.weight` `1,066 → 1,044 µs` (`577 → 589 GB/s`, **+2.1%**).
+  - `test-backend-ops` (`MUL_MAT` + `MUL_MAT_ID` for `mxfp4|q8_0|iq4_nl`): **`152/152` passed**; decode PPL (`-b 1 -ub 1 -c 512`): `17.9333 ± 2.435` vs `MMVQ_DISABLE` `18.0753 ± 2.457` (`0` NaNs); batched `-b 4 -ub 4`: `18.0236 ± 2.442` (`0` NaNs).
+- **Kill switch:** `GGML_CUDA_GP100_MMVQ_DISABLE=1`.
 
 ---
 

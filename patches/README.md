@@ -5,7 +5,7 @@ Against llama.cpp **`b10660`** (commit `6c84c7d`).
     git checkout b10660
     git am *.patch
 
-The result is already in [`../llama.cpp/`](../llama.cpp) — all 26 patches applied,
+The result is already in [`../llama.cpp/`](../llama.cpp) — all 27 patches applied,
 verified by `../tools/verify-source.sh`.
 
 | patch | scope | effect |
@@ -36,8 +36,9 @@ verified by `../tools/verify-source.sh`.
 | `0024` MoE decode fusion, post-`down_proj` reduce, `Q8_0` bias/res, chunked `lm_head` *(fork)* | `__CUDA_ARCH__ == 600` | eliminates all unfused MoE/bias decode ops & 1.16 GiB `lm_head` dequant OOM; `tg128` 97.2 -> 107.4 t/s (+10.5%) |
 | `0025` `fattn-gemm` `sinks`, `vec8` softmax WAR-race fix, `DV < 128` transposed `PV` *(fork)* | `cc < 700` | unlocks `fattn-gemm` for `attn_sinks` models, fixes `red[0]` WAR race (`red_max`/`red_sum`), 1.8x softmax, +37% `DV=64` `PV`; `gpt-oss:20B` `pp2048` +7.1% (`4k`) to +32.9% (`64k`) |
 | `0026` direct-tile + `HFMA2`-vec `Q8_0` KV FlashAttention *(fork)* | `__CUDA_ARCH__ == 600` | direct `Q8_0 -> half2` tile dequant (`D ∈ {64,128,256}`, 0 MiB staging) + `fattn-vec` `HFMA2` fallback; `gpt-oss:20B` `q8_0` `tg128` +32.3% (`d0`) to +63.1% (`d64k`); `Qwen3.8` `D=256` FA 2.34–2.61x |
+| `0027` direct `E2M1->FP16` MXFP4 MMVQ + direct-`LDS` `b32` + wave tuning *(fork)* | `__CUDA_ARCH__ == 600` | bit-exact IEEE-754 `E2M1->FP16` unpack (`18 -> 11` instr/8w, 5.2–7.9x lower NMSE), kills 64-bit `XMAD` rematerialization (`-67%`) & generic `LD.E -> LDS` (`0` left), 56-SM wave tuning; `gpt-oss:20B` `tg128 @ d0` 107.6 -> 135.1 t/s (+25.6%), `@ d32k` 89.1 -> 107.7 t/s (+20.9%), `q8_0 @ d0` 103.7 -> 129.5 t/s (+24.9%) |
 
-See [`../docs/mxfp4-and-gpt-oss.md`](../docs/mxfp4-and-gpt-oss.md) for the full write-up of fork patches `0021`–`0026` and [`../docs/negative-results.md`](../docs/negative-results.md) for negative results.
+See [`../docs/mxfp4-and-gpt-oss.md`](../docs/mxfp4-and-gpt-oss.md) for the full write-up of fork patches `0021`–`0027` and [`../docs/negative-results.md`](../docs/negative-results.md) for negative results.
 
 `0005` targets the f32<->f16 conversions that feed the cuBLAS prefill path.
 `convert_unary` handles arbitrary strides one element per thread, and the

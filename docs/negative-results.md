@@ -184,9 +184,9 @@ substitute. It found the Q6_K redundant loads in `0011`.
 
 ---
 
-## Fork additions (`0021`–`0026`, single P100, `gpt-oss:20B` MXFP4)
+## Fork additions (`0021`–`0027`, single P100, `gpt-oss:20B` MXFP4)
 
-Recorded from the `0021`–`0026` investigation (Dec 2026, 1× Tesla P100-PCIE-16GB, CUDA 12.4.1). See [`mxfp4-and-gpt-oss.md`](mxfp4-and-gpt-oss.md) for the wins.
+Recorded from the `0021`–`0027` investigation (Dec 2026, 1× Tesla P100-PCIE-16GB, CUDA 12.4.1). See [`mxfp4-and-gpt-oss.md`](mxfp4-and-gpt-oss.md) for the wins.
 
 ### Latent shared-memory WAR race in `fattn_gemm_softmax` (exposed by `0025`)
 
@@ -218,3 +218,11 @@ Default CUDA builds only instantiate `fattn-vec` for uniform KV types (`f16/f16`
 - **`-ub 2048 -fa 0`:** Hit `16,241 / 16,384 MiB` (99.1% VRAM, edge of OOM) and trailed `-fa 1` by `7–33%`.
 - **Further `0023` MXFP4 GEMM micro-tuning:** Already at `11–12 TFLOPS` on 4-bit MoE (vs ~15.8–19 TFLOPS dense FP16 peak); diminishing returns.
 - **`--cache-reuse` (KV shifting):** Left at `0` because `gpt-oss:20B` uses Sliding Window Attention (SWA).
+
+### `0027` `gp100_mmvq_mxfp4` micro-variants that lost to staged `V4` (`E2M1 -> FP16`)
+
+Tested on locked-P0 boost clocks (`2880×2880 × 4` experts, `17.63 MB` `down_proj` / `35.25 MB` `gate+up`):
+- **Zero-smem direct stride-17 `__ldg` (`5× uint32_t` + `__funnelshift_rc`, `REG 48–71`, `0 B` smem):** Lost by `7–14%` (`47.7 / 89.2 µs` vs `44.6 / 78.5 µs` staged `uint4`) because Pascal's L1 texture coalescer prefers 16-byte coalesced `LDG.128` bursts over 5 uncoalesced stride-17 `LDG.32`s.
+- **Software-pipelined next-`b0` prefetching (`REG 71 → 94`):** Lost by `7–9%` (`48.9 / 87.1 µs` vs `44.6 / 78.5 µs`) because holding double-buffered `v0`/`v1` across the compute loop dropped occupancy from 7 → 5 blocks/SM on a 3-iteration (`nb = 90`) loop.
+- **Forcing `__launch_bounds__(128, 8)` (64-reg cap) with single-row reused `stage`:** Triggered `72 B` stack frame (`84–88 B` spill stores/loads) and regressed **~2×** (`97.0 / 186.4 µs`).
+- **`R = 6` / `R = 8` (`down_proj`) and `R = 3` / `R = 4` (`gate+up`) with `NW = 2`:** Lost to `R = 4` / `R = 2` (`47.0–52.6 µs` vs `44.6 µs`, `81.1–90.4 µs` vs `78.5 µs`) due to higher register pressure and fewer blocks on `K = 2880`.

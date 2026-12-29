@@ -13,17 +13,17 @@ This repo ships a ready-to-build llama.cpp with every patch already applied:
     # two P100s: tensor split is where patches 0003/0004 apply
     llama.cpp/build/bin/llama-server -m model.gguf -ngl 99 -sm tensor
 
-`llama.cpp/` is upstream **`b10660`** plus `patches/0001`-`0026` (`0001`-`0020` from
+`llama.cpp/` is upstream **`b10660`** plus `patches/0001`-`0027` (`0001`-`0020` from
 upstream [`qr0n/p100-llama-cpp`](https://github.com/qr0n/p100-llama-cpp) plus fork
-extensions `0021`-`0026`), nothing else; `tools/verify-source.sh` re-derives it from
+extensions `0021`-`0027`), nothing else; `tools/verify-source.sh` re-derives it from
 upstream and diffs to prove that.
 
 What you get depends on your setup:
 
 | your setup | what applies | expect |
 |---|---|---|
-| any P100 (sm_60), MXFP4 MoE / `gpt-oss:20B` (`K % 32 == 0`, `attn_sinks`) | `0021`–`0025` (fork) | fp16 `HFMA2` MXFP4 MMVQ + tiled GEMM prefill + MoE decode fusion + `fattn-gemm` `sinks`/`vec8`/transposed `PV`: **`gpt-oss:20B` `pp2048` 503.6 -> 1,529.9 t/s (3.04x), `pp2048 @ d32k` 504 -> 625 t/s (+24.1%), `d64k` 302 -> 402 t/s (+32.9%), `tg128` 79.1 -> 107.6 t/s (+36.0%)** — see [`docs/mxfp4-and-gpt-oss.md`](docs/mxfp4-and-gpt-oss.md) |
-| any P100 (sm_60), `q8_0` KV cache (`-ctk q8_0 -ctv q8_0`, `D ∈ {64,128,256}`) | `0026` (fork) | direct-tile `Q8_0 -> half2` FlashAttention + `fattn-vec` `HFMA2` fallback (0 MiB FP16 staging): **`gpt-oss:20B` `q8_0` decode `tg128 @ d0` 78.4 -> 103.7 t/s (+32.3%), `@ d64k` 43.4 -> 70.7 t/s (+63.1%)**; `Qwen3.8` `D=256` `q8_0` FA **2.34–2.61x faster**, reclaiming ~1.44 GiB VRAM on 16 GB P100 — see [`docs/mxfp4-and-gpt-oss.md`](docs/mxfp4-and-gpt-oss.md) |
+| any P100 (sm_60), MXFP4 MoE / `gpt-oss:20B` (`K % 32 == 0`, `attn_sinks`) | `0021`–`0025` + `0027` (fork) | fp16 `HFMA2` MXFP4 MMVQ (direct IEEE-754 `E2M1->FP16` bit-shift + direct `LDS`) + tiled GEMM prefill + MoE decode fusion + `fattn-gemm` `sinks`/`vec8`/transposed `PV`: **`gpt-oss:20B` `pp2048` 503.6 -> 1,529.9 t/s (3.04x), `pp2048 @ d32k` 504 -> 625 t/s (+24.1%), `d64k` 302 -> 402 t/s (+32.9%), `tg128 @ d0` 79.1 -> 135.1 t/s (+70.8%, +25.6% over `0026`), `tg128 @ d32k` 107.7 t/s** — see [`docs/mxfp4-and-gpt-oss.md`](docs/mxfp4-and-gpt-oss.md) |
+| any P100 (sm_60), `q8_0` KV cache (`-ctk q8_0 -ctv q8_0`, `D ∈ {64,128,256}`) | `0026` + `0027` (fork) | direct-tile `Q8_0 -> half2` FlashAttention + `fattn-vec` `HFMA2` fallback (0 MiB FP16 staging): **`gpt-oss:20B` `q8_0` decode `tg128 @ d0` 78.4 -> 129.5 t/s (+65.2%), `@ d32k` 56.1 -> 99.7 t/s (+77.7%)**; `Qwen3.8` `D=256` `q8_0` FA **2.34–2.61x faster**, reclaiming ~1.44 GiB VRAM on 16 GB P100 — see [`docs/mxfp4-and-gpt-oss.md`](docs/mxfp4-and-gpt-oss.md) |
 | any P100 (sm_60), quantized model | `0007` + `0008` | fp16 matrix-vector path: **Llama-3.1-8B Q4_K_M tg 39.3 -> 79.6, i.e. 2.03x**; qwen3.8-27b tg 25.0 -> 33.7 on two cards, MTP 26.2 -> 40.9 tok/s on real prompts, *more* accurate than stock — see [`docs/fp16-mmvq.md`](docs/fp16-mmvq.md) |
 | any P100, several sequences at once (`llama-server --parallel N`, concurrent agents) | `0011` (on top of `0007`-`0009`), then `0016` | batched decode on the fp16 and fused paths: **qwen3.8-27b, 4 concurrent agents 16.0 -> 20.3 tok/s each (58.7 -> 72.9 aggregate)**, one agent unchanged — see [`docs/concurrent-decode.md`](docs/concurrent-decode.md). `0016` adds multi-column Q3_K and large-matrix Q8_0 kernels: +1.7% more at 4 sequences, and MTP verification on those types leaves the int8 path |
 | any pre-Volta card, long context | `0010`, **code from [Kmic-68's fork](https://github.com/Kmic-68/llama.cpp)** | cuBLAS-GEMM flash attention for long prefill plus GQA-6 tile kernels: **qwen3.8-27b pp2048 at 32k depth 285.6 -> 352.9 (+23.6%)** on cuBLAS 12.4, perplexity unchanged; on any other cuBLAS `0015` runs it in fp32, which gives 295 (+3.4%) — see [`docs/long-context-attention.md`](docs/long-context-attention.md) |
