@@ -5,7 +5,7 @@ Against llama.cpp **`b10660`** (commit `6c84c7d`).
     git checkout b10660
     git am *.patch
 
-The result is already in [`../llama.cpp/`](../llama.cpp) — all 27 patches applied,
+The result is already in [`../llama.cpp/`](../llama.cpp) — all 28 patches applied,
 verified by `../tools/verify-source.sh`.
 
 | patch | scope | effect |
@@ -37,8 +37,9 @@ verified by `../tools/verify-source.sh`.
 | `0025` `fattn-gemm` `sinks`, `vec8` softmax WAR-race fix, `DV < 128` transposed `PV` *(fork)* | `cc < 700` | unlocks `fattn-gemm` for `attn_sinks` models, fixes `red[0]` WAR race (`red_max`/`red_sum`), 1.8x softmax, +37% `DV=64` `PV`; `gpt-oss:20B` `pp2048` +7.1% (`4k`) to +32.9% (`64k`) |
 | `0026` direct-tile + `HFMA2`-vec `Q8_0` KV FlashAttention *(fork)* | `__CUDA_ARCH__ == 600` | direct `Q8_0 -> half2` tile dequant (`D ∈ {64,128,256}`, 0 MiB staging) + `fattn-vec` `HFMA2` fallback; `gpt-oss:20B` `q8_0` `tg128` +32.3% (`d0`) to +63.1% (`d64k`); `Qwen3.8` `D=256` FA 2.34–2.61x |
 | `0027` direct `E2M1->FP16` MXFP4 MMVQ + direct-`LDS` `b32` + wave tuning *(fork)* | `__CUDA_ARCH__ == 600` | bit-exact IEEE-754 `E2M1->FP16` unpack (`18 -> 11` instr/8w, 5.2–7.9x lower NMSE), kills 64-bit `XMAD` rematerialization (`-67%`) & generic `LD.E -> LDS` (`0` left), 56-SM wave tuning; `gpt-oss:20B` `tg128 @ d0` 107.6 -> 135.1 t/s (+25.6%), `@ d32k` 89.1 -> 107.7 t/s (+20.9%), `q8_0 @ d0` 103.7 -> 129.5 t/s (+24.9%) |
+| `0028` `BN=128` packed-B + `E2M1->FP16` MXFP4 MMQ prefill *(fork)* | `__CUDA_ARCH__ == 600` | ports `E2M1->FP16` unpack, fixes `apply_glu` I-cache bloat (`58.6 -> ~30 KB`, `cmem[2] 808 -> 4 B`), adds fused `gather_pack128` + `BN=128` (`3 blk/SM`, `14.47 TFLOPS` `gate+up`) with `rem_split = 96` compact worklist + `5 blk/SM` non-GLU `BN=64`; `gpt-oss:20B` `pp2048 @ d0` 1,529.5 -> 1,563.1 t/s (+2.2%), `pp512` 1,344.5 -> 1,367.7 t/s, `pp2048 @ d4k` 1,277.3 -> 1,293.3 t/s |
 
-See [`../docs/mxfp4-and-gpt-oss.md`](../docs/mxfp4-and-gpt-oss.md) for the full write-up of fork patches `0021`–`0027` and [`../docs/negative-results.md`](../docs/negative-results.md) for negative results.
+See [`../docs/mxfp4-and-gpt-oss.md`](../docs/mxfp4-and-gpt-oss.md) for the full write-up of fork patches `0021`–`0028` and [`../docs/negative-results.md`](../docs/negative-results.md) for negative results.
 
 `0005` targets the f32<->f16 conversions that feed the cuBLAS prefill path.
 `convert_unary` handles arbitrary strides one element per thread, and the
