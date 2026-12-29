@@ -5,8 +5,8 @@ Against llama.cpp **`b10660`** (commit `6c84c7d`).
     git checkout b10660
     git am *.patch
 
-The result is already in [`../llama.cpp/`](../llama.cpp) — all seven applied,
-checked 2026-09-19 by `../tools/verify-source.sh`.
+The result is already in [`../llama.cpp/`](../llama.cpp) — all 26 patches applied,
+verified by `../tools/verify-source.sh`.
 
 | patch | scope | effect |
 |---|---|---|
@@ -17,6 +17,27 @@ checked 2026-09-19 by `../tools/verify-source.sh`.
 | `0005` vectorise contiguous `convert_unary` | all architectures; contiguous + aligned only | +4.6% real-request pp on qwen3.8-27b, tg unchanged; independent of `0001`-`0004` |
 | `0006` internal AllReduce for N GPUs | `-sm tensor` on 3+ GPUs, all architectures | lets `0003`/`0004` apply beyond two cards; correctness-tested only, no 3-GPU speed data; needs `0003` on Pascal |
 | `0007` GP100 fp16 matrix-vector path | `__CUDA_ARCH__ == 600` device code only; batch 1..8 | qwen3.8-27b tg128 25.04 -> 33.22, MTP (draft 3) 26.15 -> 40.91 tok/s on real prompts, KLD vs Q8_0 better than stock; see [`../docs/fp16-mmvq.md`](../docs/fp16-mmvq.md). Replaces the `0001`/`0002` MMVQ path on GP100 for the types it covers |
+| `0008` split-K Q8_0/IQ4_NL MMVQ | `__CUDA_ARCH__ == 600` | splits short-row walk across 4 warps so 24-row matrices leave the serial chain |
+| `0009` gated delta-net state fusions | `__CUDA_ARCH__ == 600`, single-seq decode | folds recurrent state plumbing into kernels (+9.1% real-use decode, bit-identical); see [`../docs/delta-net-fusions.md`](../docs/delta-net-fusions.md) |
+| `0010` pre-Volta long-context FlashAttention (Kmic-68) | `cc < 700`, `nt >= 128`, `nkv >= 4096` | cuBLAS-GEMM FA + GQA-6 tile + direct `q4_0` tile (+23.6% pp2048 at 32k on cuBLAS 12.4); see [`../docs/long-context-attention.md`](../docs/long-context-attention.md) |
+| `0011` GP100 batched decode | `__CUDA_ARCH__ == 600`, `--parallel N` | extends fp16 MMVQ, in-place state reads, norm fusion, and Q6_K multi-col to 2..8 seqs (+28% at 4 seqs); see [`../docs/concurrent-decode.md`](../docs/concurrent-decode.md) |
+| `0012` gate GQA-6 FA tiles to GP100 | `cc == 600` | prevents zero-occupancy launch assertion on `sm_61` P40 |
+| `0013` drop unused 8-row GLU Q6_K instantiation | `cc == 600` | fixes CUDA 12.8 `ptxas` 56 KB smem build failure (#3) |
+| `0014` clear recurrent states with fill | all architectures | avoids `0 * NaN = NaN` slot poisoning on reset |
+| `0015` cuBLAS 12.4 gate for FP16 GEMM FA | `cc < 700` | keeps FP16 GEMM FA on cuBLAS 12.4 and falls back to FP32 elsewhere (#4); override via `GGML_CUDA_FA_GEMM_PREC` |
+| `0016` multi-col Q3_K & large Q8_0 MMVQ + batched softplus | `__CUDA_ARCH__ == 600` | closes remaining 2..8-column int8 fallbacks |
+| `0017` size uncached activation pool buffer dynamically | `__CUDA_ARCH__ == 600` | fixes buffer overrun when `K * ncols > 8 * 17408` |
+| `0018` 4-column gated delta-net prefill + Q3_K R=8 | `__CUDA_ARCH__ == 600` | +3.8% pp2048/pp8192 on gated delta-net models, bit-identical |
+| `0019` block `MUL_MAT + ADD` int8 fallback | `cc == 600` | stops biased matmuls from fusing into int8 kernel (+15% on single-card Llama-3.1-8B, PR #8) |
+| `0020` gate GP100 MMVQ fusion on `gp100_mmvq_supported` | `cc == 600` | blocks all unsupported fusions from falling back to int8 on GP100 |
+| `0021` relax Q8_0/IQ4_NL MMVQ & RMSNorm to `K % 32 == 0` *(fork)* | `__CUDA_ARCH__ == 600` | misaligned row staging unlocks `K = 2880` (`gpt-oss:20B` `output.weight`, `attn_qkv`, `RMSNorm`) |
+| `0022` FP16 `HFMA2` `MXFP4` MMVQ + `MUL_MAT_ID` *(fork)* | `__CUDA_ARCH__ == 600` | `+12`-shifted `PRMT` lookups, `mmid` cap `4 -> 8`, fused GLU/bias; `gpt-oss:20B` `tg128` +23.1%, `n=8` `MUL_MAT_ID` 4.13x |
+| `0023` FP16 `HFMA2` `MXFP4` `MUL_MAT_ID` tiled GEMM *(fork)* | `__CUDA_ARCH__ == 600` | double-buffered `16 KB` smem prefill GEMM + fused GLU/bias; `gpt-oss:20B` `pp2048` 503.6 -> 1,529.3 t/s (3.04x at `-ub 2048`) |
+| `0024` MoE decode fusion, post-`down_proj` reduce, `Q8_0` bias/res, chunked `lm_head` *(fork)* | `__CUDA_ARCH__ == 600` | eliminates all unfused MoE/bias decode ops & 1.16 GiB `lm_head` dequant OOM; `tg128` 97.2 -> 107.4 t/s (+10.5%) |
+| `0025` `fattn-gemm` `sinks`, `vec8` softmax WAR-race fix, `DV < 128` transposed `PV` *(fork)* | `cc < 700` | unlocks `fattn-gemm` for `attn_sinks` models, fixes `red[0]` WAR race (`red_max`/`red_sum`), 1.8x softmax, +37% `DV=64` `PV`; `gpt-oss:20B` `pp2048` +7.1% (`4k`) to +32.9% (`64k`) |
+| `0026` direct-tile + `HFMA2`-vec `Q8_0` KV FlashAttention *(fork)* | `__CUDA_ARCH__ == 600` | direct `Q8_0 -> half2` tile dequant (`D ∈ {64,128,256}`, 0 MiB staging) + `fattn-vec` `HFMA2` fallback; `gpt-oss:20B` `q8_0` `tg128` +32.3% (`d0`) to +63.1% (`d64k`); `Qwen3.8` `D=256` FA 2.34–2.61x |
+
+See [`../docs/mxfp4-and-gpt-oss.md`](../docs/mxfp4-and-gpt-oss.md) for the full write-up of fork patches `0021`–`0026` and [`../docs/negative-results.md`](../docs/negative-results.md) for negative results.
 
 `0005` targets the f32<->f16 conversions that feed the cuBLAS prefill path.
 `convert_unary` handles arbitrary strides one element per thread, and the
