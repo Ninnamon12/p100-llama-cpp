@@ -1,6 +1,6 @@
-# Further Improvements & Roadmap (`0030+`)
+# Further Improvements & Roadmap (`0031+`)
 
-_Last updated: 2026-12-30. Grounded in `qr0n/p100-llama-cpp` (`b10660` + `patches/0001`–`0020`) and fork patches `0021`–`0029` (`Ninnamon12/p100-llama-cpp`)._
+_Last updated: 2026-12-30. Grounded in `qr0n/p100-llama-cpp` (`b10660` + `patches/0001`–`0020`) and fork patches `0021`–`0030` (`Ninnamon12/p100-llama-cpp`)._
 
 ---
 
@@ -31,7 +31,7 @@ Keep upstream PRs tightly scoped rather than bundling all 8 patches together:
 
 ---
 
-## 3. Phase 2 — Broadening Patches (`0029`–`0032`)
+## 3. Phase 2 — Broadening Patches (`0029`–`0033`)
 
 ### `0029` — Port `0027`'s direct-`LDS` fix to the remaining 5 staged MMVQ kernels _(Done)_
 - **Target:** `llama.cpp/ggml/src/ggml-cuda/mmvq-gp100.cu` (`gp100_mmvq_q6_K`, `gp100_mmvq_q6_K_nc`, `gp100_mmvq_q3_K`, `gp100_mmvq_b32_nc`, `gp100_mmvq_q3_K_nc`, plus `gp100_mmvq_b32`).
@@ -43,22 +43,32 @@ Keep upstream PRs tightly scoped rather than bundling all 8 patches together:
   - `iq4_nl`: `n=1` `+4.2%`, `n=2` `+17.0%` (`108.8` vs `127.2 µs`), `n=3` `+27.2%` (`124.6` vs `158.4 µs`) — **enabled `IQ4_NL_nc` for `2..3` cols on `ne[1] >= 2048`** (`n=4..8` stay generic because cross-row activation CSE breaks at `NC >= 4`: `262.1` vs `189.2 µs`).
   - Correctness: `MUL_MAT` `145/145`, `MUL_MAT_VEC_FUSION` `446/446`, `tools/verify-source.sh` passes (`b10660 + 29 patches`).
 
-### `0030` — Broaden `0022`/`0024` MoE `MUL_MAT_ID` decode (`n = 1..8`) to all GP100 quants
+### `0030` — Extract `mmq-gp100.cu` TU + pluggable A-tile loader (`MXFP4`, `Q8_0`, `Q4_0` MoE prefill) _(Done)_
+- **Target:** `mmvq-gp100.{cu,cuh}`, new `mmq-gp100.{cu,cuh}`, `mmq.cu`, and `ggml-cuda.cu`.
+- **Implemented:**
+  - Extracted the entire MoE prefill GEMM (`1,305` lines) out of `mmvq-gp100.cu` (`3,966 → 2,661` lines, `-33%`) into `mmq-gp100.{cu,cuh}` so MMVQ and MMQ compile in parallel.
+  - Factored a templated `QK=32` A-tile loader trait (`gp100_mmq_a_loader<type, B128_SPLIT>`) sharing the quant-agnostic `BN=128`/`64`/`32` packed-B gather, `HFMA2` MMA core, and fused `gate+up+bias+GLU` / `ADD_ID` bias epilogues across `MXFP4`, `Q8_0` (in-place stage 0/1 streaming, exact `0x6400` FP16 bias unpack), and `Q4_0` (exact `0x6400` nibble unpack + deferred `kb+1` prefetch).
+  - `cuobjdump -res-usage`: `STACK:0` across all 75 kernels (`b128`: `MXFP4` `REG:80`, `Q8_0` `REG:79`, `Q4_0` `REG:78`, all `3 blk/SM`).
+- **Measured (`0030` vs `GGML_CUDA_GP100_MMQ_DISABLE=1`):**
+  - `test-backend-ops perf MUL_MAT_ID` (`32` experts top-4, `1792×2048`): `q4_0` **2.57–4.43×** (`n=512` `8.90 TFLOPS`), `q8_0` **1.77–2.73×** (`n=512` `6.32 TFLOPS`); (`128` experts top-8, `768×2048`): `q4_0` **2.23–4.29×**, `q8_0` **1.84–2.65×**.
+  - Standalone `32×4` `2880×2880` `n=2048` (`BN=128`): `q4_0` fused `gate+up` **`14.25 TFLOPS`** (**3.37×**), `q8_0` **`13.61 TFLOPS`** (**3.09×**), `mxfp4` **`13.82 TFLOPS`** (**3.39×**).
+  - `llama-bench gpt-oss-20b-MXFP4`: `pp512` `1,366.42 ± 5.88 t/s`, `pp2048` `1,563.20 ± 1.66 t/s` (`0028` parity).
+  - Correctness: `MUL_MAT_ID` `223/223`, `MUL_MAT_ID_FUSION` `3/3`, `MUL_MAT` `153/153`, skewed-routing `BN=128/64/32` + fused GLU/bias `60/60`, `tools/verify-source.sh` passes (`b10660 + 30 patches`).
+
+### `0031` — Broaden `0022`/`0024` MoE `MUL_MAT_ID` decode (`n = 1..8`) to all GP100 quants
 - **Target:** `mmvq-gp100.cu` (`L1866` `if (ids) return false;`), `mmvq.cu` (`L287` `get_mmvq_mmid_max_batch`), and `ggml-cuda.cu` (`L4444` `MXFP4`-only gate on `gp100_moe_sum_add`).
 - **Mechanism:**
   - Add `s16` half-block sums to `gp100_prep_act_2d` (for `Q6_K`).
   - Add a thin `blockIdx.y` expert-indexing preamble (`expert = ids[tok * stride_ids + slot]`) to `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `Q8_0`, `IQ4_NL`, and `Q3_K` while leaving their inner K-loops untouched.
-  - Raise `get_mmvq_mmid_max_batch` from `4 → 8` for all GP100-supported types and generalize `0024`'s post-`down_proj` `gp100_moe_sum_add` beyond `MXFP4`.
+  - Raise `get_mmvq_mmid_max_batch` from `4 → 8` for all GP100-supported types (also closing the `n=5..8` low-occupancy `Q8_0` `BN=32` gap from `0030`) and generalize `0024`'s post-`down_proj` `gp100_moe_sum_add` beyond `MXFP4`.
 - **Expected impact:** Moves all non-MXFP4 MoE models (`Qwen3-30B-A3B`, `Qwen3-Coder-Next`, `Qwen3.5-MoE`, `Mixtral`, `DeepSeek`, `GLM-4.5-Air`, `Llama-4`) off emulated-`dp4a` `mul_mat_vec_q` for batch `1..8`.
 
-### `0031` — Broaden `0023`/`0028` `gp100_mmq_id` tiled MoE prefill GEMM
-- **Target:** `mmvq-gp100.cu` (or split `mmq-gp100.cu`) and `ggml-cuda.cu`.
-- **Mechanism:** Factor the already quant-agnostic `BN=128`/`64`/`32` packed-B gather (`gp100_mmq_build_b128_tiles` + `gp100_mmq_gather_pack128`), `HFMA2` MMA core, and fused `gate+up+bias+GLU` epilogue away from a templated A-tile loader:
-  1. **`Q8_0` and `Q4_0` first:** Same `QK = 32` block geometry as `MXFP4` (`BK = 32` / `BK_SH = 16`), so only `load_a_raw` + `store_a_stage` change.
-  2. **`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS` next:** Fold super-block scale and min (`d * sc * q - dmin * m`) directly into FP16 `A_sh` during tile staging so the `B_sh` gather, MMA loop, and GLU epilogue remain completely unchanged.
-- **Expected impact:** Brings `0023`/`0028`'s `2.5–3×` MoE prefill speedup to all major quantized MoE models.
+### `0032` — Extend `mmq-gp100.cu` A-tile loaders to K-quants (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`)
+- **Target:** `mmq-gp100.cu` (building directly on `0030`'s pluggable `gp100_mmq_a_loader` trait).
+- **Mechanism:** Add `QK_K = 256` A-tile loader specializations folding super-block scale and min (`d * sc * q - dmin * m`) directly into FP16 `A_sh` during `BK=32` tile staging so the `B_sh` gather, `BN=128`/`64`/`32` MMA loop, and fused GLU/bias epilogue remain completely unchanged.
+- **Expected impact:** Brings `0023`/`0028`/`0030`'s `2.5–4.4×` MoE prefill speedup to `Q4_K_M`/`Q5_K_M`/`Q6_K`/`IQ4_XS` quantized MoE models.
 
-### `0032` — Generalize `fattn-gemm.cu` & tune `fattn-tile.cuh` for P100
+### `0033` — Generalize `fattn-gemm.cu` & tune `fattn-tile.cuh` for P100
 - **`fattn-gemm.cu`:**
   - Re-test `GGML_CUDA_FA_GEMM_PREC=16` on CUDA 12.6/12.8/12.9 now that `0025` fixed the `red[0]` WAR race in `fattn_gemm_softmax` (could remove the `-17%` to `-27%` `PREC=32` penalty from `0015` on non-12.4 toolchains).
   - Lift `K->ne[0] != V->ne[0]` (L517) to unlock DeepSeek/Kimi MLA (`192/128`, `576/512`) and `320/256` (`D` and `DV` are already tracked separately).
@@ -80,8 +90,8 @@ Keep upstream PRs tightly scoped rather than bundling all 8 patches together:
   - Audit `0009`/`0011`/`0018` in `gated_delta_net.cu` (`ggml_cuda_gdn_state_gather`) and `ggml-cuda.cu` (`ggml_cuda_gp100_gdn_gather`), verifying tensor device/buffer residency under multi-GPU `--fit` splits and `CPW = 4` bounds.
 - **Multi-GPU AllReduce (`allreduce.cu`):**
   - Copy-engine transfers remain ~9.3% of 2-GPU prefill; sweep `copy_threshold`, chunk size, and native `fp16` vs software `bf16` wire format on Pascal.
-- **Split `mmvq-gp100.cu` (3,941 lines):**
-  - Split into `mmvq-gp100-common.cuh`, `mmvq-gp100-kquants.cu`, `mmvq-gp100-b32.cu`, `mmvq-gp100-mxfp4.cu`, and `mmq-gp100.cu` before adding more `0030`/`0031` quant instantiations to keep parallel `nvcc` compile times fast.
+- **Further split `mmvq-gp100.cu` (`2,661` lines after `0030` extracted `mmq-gp100.cu`):**
+  - Split remaining MMVQ kernels into `mmvq-gp100-common.cuh`, `mmvq-gp100-kquants.cu`, `mmvq-gp100-b32.cu`, and `mmvq-gp100-mxfp4.cu` if `0031` MMVQ `MUL_MAT_ID` instantiations grow compile time.
 - **Build & Test Tooling:**
   - Warn in `build.sh` when CUDA 12.x != 12.4 (noting `0015`'s `PREC=32` fallback), and add optional `ccache` / `GGML_CUDA_FA_ALL_QUANTS` toggles.
   - Add a one-command regression script in `tools/` running `test-backend-ops` over all GP100-touched ops (`MUL_MAT`, `MUL_MAT_ID`, `MUL_MAT_VEC_FUSION`, `FLASH_ATTN_EXT`, `GATED_DELTA_NET`, `SSM_CONV`, `RMS_NORM`) plus `tools/verify-source.sh`.

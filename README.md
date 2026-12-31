@@ -13,16 +13,16 @@ This repo ships a ready-to-build llama.cpp with every patch already applied:
     # two P100s: tensor split is where patches 0003/0004 apply
     llama.cpp/build/bin/llama-server -m model.gguf -ngl 99 -sm tensor
 
-`llama.cpp/` is upstream **`b10660`** plus `patches/0001`-`0029` (`0001`-`0020` from
+`llama.cpp/` is upstream **`b10660`** plus `patches/0001`-`0030` (`0001`-`0020` from
 upstream [`qr0n/p100-llama-cpp`](https://github.com/qr0n/p100-llama-cpp) plus fork
-extensions `0021`-`0029`), nothing else; `tools/verify-source.sh` re-derives it from
+extensions `0021`-`0030`), nothing else; `tools/verify-source.sh` re-derives it from
 upstream and diffs to prove that.
 
 What you get depends on your setup:
 
 | your setup | what applies | expect |
 |---|---|---|
-| any P100 (sm_60), MXFP4 MoE / `gpt-oss:20B` (`K % 32 == 0`, `attn_sinks`) | `0021`–`0025`, `0027`–`0028` (fork) | fp16 `HFMA2` MXFP4 MMVQ (direct IEEE-754 `E2M1->FP16` bit-shift + direct `LDS`) + `BN=128` packed-B tiled GEMM prefill + MoE decode fusion + `fattn-gemm` `sinks`/`vec8`/transposed `PV`: **`gpt-oss:20B` `pp2048` 503.6 -> 1,563.1 t/s (3.10x), `pp2048 @ d4k` 1,293.3 t/s, `pp2048 @ d32k` 504 -> 629.7 t/s (+24.9%), `d64k` 302 -> 402 t/s (+32.9%), `tg128 @ d0` 79.1 -> 135.5 t/s (+71.3%), `tg128 @ d32k` 109.0 t/s** — see [`docs/mxfp4-and-gpt-oss.md`](docs/mxfp4-and-gpt-oss.md) |
+| any P100 (sm_60), MXFP4 / `Q8_0` / `Q4_0` MoE / `gpt-oss:20B` (`K % 32 == 0`, `attn_sinks`) | `0021`–`0025`, `0027`–`0028`, `0030` (fork) | fp16 `HFMA2` MXFP4 MMVQ (direct IEEE-754 `E2M1->FP16` bit-shift + direct `LDS`) + `BN=128` packed-B tiled GEMM prefill (`MXFP4`, `Q8_0`, `Q4_0`: up to `13.6–14.3 TFLOPS`, **2–4.4x** over emulated-`dp4a` MMQ) + MoE decode fusion + `fattn-gemm` `sinks`/`vec8`/transposed `PV`: **`gpt-oss:20B` `pp2048` 503.6 -> 1,563.2 t/s (3.10x), `pp2048 @ d4k` 1,293.3 t/s, `pp2048 @ d32k` 504 -> 629.7 t/s (+24.9%), `d64k` 302 -> 402 t/s (+32.9%), `tg128 @ d0` 79.1 -> 135.5 t/s (+71.3%), `tg128 @ d32k` 109.0 t/s** — see [`docs/mxfp4-and-gpt-oss.md`](docs/mxfp4-and-gpt-oss.md) |
 | any P100 (sm_60), `q8_0` KV cache (`-ctk q8_0 -ctv q8_0`, `D ∈ {64,128,256}`) | `0026` + `0027` (fork) | direct-tile `Q8_0 -> half2` FlashAttention + `fattn-vec` `HFMA2` fallback (0 MiB FP16 staging): **`gpt-oss:20B` `q8_0` decode `tg128 @ d0` 78.4 -> 129.5 t/s (+65.2%), `@ d32k` 56.1 -> 99.7 t/s (+77.7%)**; `Qwen3.8` `D=256` `q8_0` FA **2.34–2.61x faster**, reclaiming ~1.44 GiB VRAM on 16 GB P100 — see [`docs/mxfp4-and-gpt-oss.md`](docs/mxfp4-and-gpt-oss.md) |
 | any P100 (sm_60), quantized model | `0007` + `0008` | fp16 matrix-vector path: **Llama-3.1-8B Q4_K_M tg 39.3 -> 79.6, i.e. 2.03x**; qwen3.8-27b tg 25.0 -> 33.7 on two cards, MTP 26.2 -> 40.9 tok/s on real prompts, *more* accurate than stock — see [`docs/fp16-mmvq.md`](docs/fp16-mmvq.md) |
 | any P100, several sequences at once (`llama-server --parallel N`, concurrent agents) | `0011` (on top of `0007`-`0009`), then `0016` | batched decode on the fp16 and fused paths: **qwen3.8-27b, 4 concurrent agents 16.0 -> 20.3 tok/s each (58.7 -> 72.9 aggregate)**, one agent unchanged — see [`docs/concurrent-decode.md`](docs/concurrent-decode.md). `0016` adds multi-column Q3_K and large-matrix Q8_0 kernels: +1.7% more at 4 sequences, and MTP verification on those types leaves the int8 path |
@@ -223,7 +223,7 @@ GLU, and scaled `MUL_MAT`/GLU from fusing and falling back to int8 `mul_mat_vec_
 on GP100 (`test-backend-ops` `MUL_MAT_VEC_FUSION` 446/446 pass; `nvprof` shows 0
 fused int8 fallbacks across all 7 GP100 quant types while plain SwiGLU stays fused).
 
-**Fork extensions (`0021`–`0029`, `Ninnamon12/p100-llama-cpp`)** — see
+**Fork extensions (`0021`–`0030`, `Ninnamon12/p100-llama-cpp`)** — see
 [`docs/mxfp4-and-gpt-oss.md`](docs/mxfp4-and-gpt-oss.md) for full details, kill
 switches, and negative results:
 
@@ -263,6 +263,12 @@ switches, and negative results:
   (`q6_K`, `q6_K_nc`, `q3_K`, `b32_nc`, `q3_K_nc`) plus `b32`, unlocking `Q6_K_nc` across
   `2..8` cols (`n=5` **1.66x** vs generic) and `IQ4_NL_nc` at `2..3` cols (**+17–27%**),
   and boosting `Q6_K`/`Q3_K`/`Q8_0`/`IQ4_NL` `MUL_MAT` by `+1.7%` to `+16.6%`.
+- **`0030`** extracts the MoE prefill GEMM out of `mmvq-gp100.cu` (`3,966 -> 2,661` lines,
+  `-33%`) into its own `mmq-gp100.{cu,cuh}` translation unit and factors a pluggable `QK=32`
+  A-tile loader trait (`MXFP4`, `Q8_0`, `Q4_0`) with `STACK:0` across all 75 kernels (`Q4_0`
+  MoE prefill **2.23–4.43x**, up to `14.25 TFLOPS` fused `gate+up`; `Q8_0` **1.77–3.09x**,
+  up to `13.61 TFLOPS`; `MXFP4` matches `0028` at `1,563.2 t/s` `pp2048` / `1,366.4 t/s`
+  `pp512`).
 
 `0001` and `0002` are 61 added lines across two files: one architecture-neutral,
 the other guarded to GP100 and byte-identical SASS on every other card. `0003` and
@@ -472,7 +478,7 @@ hence the explicit gcc-13.
 
 | path | |
 |---|---|
-| `llama.cpp/` | upstream `b10660` + all 29 patches (`0001`–`0029`), ready to build |
+| `llama.cpp/` | upstream `b10660` + all 30 patches (`0001`–`0030`), ready to build |
 | `build.sh` | CUDA 12 / sm_60 build of `llama.cpp/`; `CUDA_ARCH`, `JOBS` overridable |
 | `tools/verify-source.sh` | re-derives `llama.cpp/` from upstream + `patches/` and diffs it |
 | `bench/sweep.cu` | self-verifying arithmetic and bandwidth sweep for GP100 — the source of the fp16-vs-int8 numbers above |
