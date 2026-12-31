@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ninnamon12 <ninnemanb@icloud.com>
+Date: Thu, 31 Dec 2026 09:55:00 -0600
+Subject: [PATCH] CUDA: fix fattn-vec KQ shared-memory OOB for D < nthreads (D=64, ncols > 4)
+
+In flash_attn_ext_vec (fattn-vec.cuh), the main KV loop writes
+KQ[j * nthreads + tid] for j in [0, ncols - 1] and tid in [0, nthreads - 1],
+requiring ncols * nthreads elements. However, ne_KQ was sized as ncols * D
+and ne_combine as nwarps * V_cols_per_iter * D.
+
+When D == 64, nthreads == 128, nwarps == 4, and V_cols_per_iter == 2 (all
+quantized V, or F16/BF16 on Pascal/Maxwell), max(ne_KQ, ne_combine) evaluated
+to only 512 floats (2,048 B) even for ncols == 6 or ncols == 8:
+- ncols == 8 (gqa == 8): wrote KQ[512..1023] (2,048 B OOB)
+- ncols == 6 (gqa == 6): wrote KQ[512..767] (1,024 B OOB)
+
+On sm_60 (Tesla P100), STS into [0x000..0xfff] directly overwrote Q_h2_s
+(0x800), Q_off_s (0xc00), Q_post_s (0xe00), and KQ_max_shared (0xe20) on
+iteration 0, producing 100% NaN (4,096/4,096) on D=64, gqa=8, q4_0 decode
+at nkv=4096 (and 2,944/3,072 NaN on gqa=6 q4_0; 3,904/4,096 NaN on gqa=8
+q8_0 with GGML_CUDA_FA_TILE_Q8_0=0).
+
+Fix ne_KQ to ncols * (D > nthreads ? D : nthreads), leaving D >= 128
+unchanged and keeping all 116 flash_attn_ext_vec instantiations <= 24,624 B
+shared memory (Q_h2_s now at 0x1000 for ncols=8, 0xc00 for ncols=6;
+4 blk/SM occupancy, REG=128, STACK=416 unchanged).
+
+Verified live on Tesla P100 (CUDA0 vs CPU at nkv=256 and nkv=4096):
+- D=64 gqa=8 q4_0: 0/4096 NaN, NMSE 1.78e-6 (256) / 2.13e-6 (4096)
+- D=64 gqa=6 q4_0: 0/3072 NaN, NMSE 1.87e-6 (256) / 2.16e-6 (4096)
+- D=64 gqa=8 q8_0 (TILE=0): 0/4096 NaN, NMSE 1.76e-6 (256) / 2.16e-6 (4096)
+- test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT: 2936/2936 passed.
+---
+ ggml/src/ggml-cuda/fattn-vec.cuh | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index de5c2c2..5339809 100644
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -150,7 +150,7 @@ static __global__ void flash_attn_ext_vec(
+     const int tid = WARP_SIZE*threadIdx.y + threadIdx.x;
+     __builtin_assume(tid < nthreads);
+ 
+-    constexpr int ne_KQ      = ncols*D;
++    constexpr int ne_KQ      = ncols*(D > nthreads ? D : nthreads);
+     constexpr int ne_combine = nwarps*V_cols_per_iter*D;
+ #ifdef V_DOT2_F32_F16_AVAILABLE
+     half2            VKQ[ncols][(D/2)/nthreads_V] = {{{0.0f, 0.0f}}};
+-- 
+2.43.0

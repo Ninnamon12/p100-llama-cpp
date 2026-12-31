@@ -13,9 +13,9 @@ This repo ships a ready-to-build llama.cpp with every patch already applied:
     # two P100s: tensor split is where patches 0003/0004 apply
     llama.cpp/build/bin/llama-server -m model.gguf -ngl 99 -sm tensor
 
-`llama.cpp/` is upstream **`b10660`** plus `patches/0001`-`0032` (`0001`-`0020` from
+`llama.cpp/` is upstream **`b10660`** plus `patches/0001`-`0033` (`0001`-`0020` from
 upstream [`qr0n/p100-llama-cpp`](https://github.com/qr0n/p100-llama-cpp) plus fork
-extensions `0021`-`0032`), nothing else; `tools/verify-source.sh` re-derives it from
+extensions `0021`-`0033`), nothing else; `tools/verify-source.sh` re-derives it from
 upstream and diffs to prove that.
 
 What you get depends on your setup:
@@ -67,23 +67,24 @@ It does not happen with cuBLAS 12.4. `0015` keeps fp16 on 12.4 and runs fp32 on
 every other version; the server log says which. If you see it on 12.4, set
 `GGML_CUDA_FA_GEMM_PREC=32` and please report it.
 
-**Diagnostic Audit Advisory (`0001`–`0032` — fixes pending in Patch `0033`)** —
+**Diagnostic Audit Advisory (`0001`–`0032` — `P0-1` fixed in Patch `0033`; remaining fixes pending)** —
 a full static SASS (`6,772` `sm_60` kernels), live P100 A/B crossover, and
 pre-Volta correctness audit of `b10660 + patches/0001..0032` found several hidden
 bugs and crossover regressions that users of these patches (both this fork and
-upstream `0001`–`0020`) should be aware of before Patch `0033` lands. See
+upstream `0001`–`0020`) should be aware of. See
 [`docs/gp100-audit-0001-0032.md`](docs/gp100-audit-0001-0032.md) for full SASS
 proofs, line numbers, live benchmarks, and confirmed-clean areas.
 
-- **CRITICAL (`P0-1`, live-verified 100% NaN): `D=64`, `gqa ∈ {6, 8}` with
-  quantized KV cache (`-ctk q4_0 -ctv q4_0` or `GGML_CUDA_FA_TILE_Q8_0=0`) at
-  `nkv >= ~1024`.** In `fattn-vec.cuh:153,539`, `__shared__ float KQ[512]`
-  (`2,048 B`) is written up to `KQ[1023]` (`4,096 B`), clobbering `Q_h2_s`,
-  `Q_off_s`, `Q_post_s`, and `KQ_max_shared` on every KV iteration after the
-  first (`4,096/4,096` NaNs reproduced live on P100 at `nkv=4096` for
-  `gpt-oss:20B` `q4_0`). **Workaround until `0033`:** use `-ctk f16 -ctv f16` or
-  `-ctk q8_0 -ctv q8_0` (which uses `fattn-tile` direct-tile on `D=64` and is
-  unaffected).
+- **FIXED IN PATCH `0033` (`P0-1`, was live-verified 100% NaN): `D=64`,
+  `gqa ∈ {6, 8}` with quantized KV cache (`-ctk q4_0 -ctv q4_0` or
+  `GGML_CUDA_FA_TILE_Q8_0=0`) at `nkv >= ~1024`.** In `fattn-vec.cuh:153,539`,
+  `__shared__ float KQ[512]` (`2,048 B`) was written up to `KQ[1023]`
+  (`4,096 B`), clobbering `Q_h2_s`, `Q_off_s`, `Q_post_s`, and `KQ_max_shared`
+  on every KV iteration after the first (`4,096/4,096` NaNs reproduced live on
+  P100 at `nkv=4096` for `gpt-oss:20B` `q4_0`). Patch `0033` sizes
+  `ne_KQ = ncols * (D > nthreads ? D : nthreads)`, moving `Q_h2_s` to `0x1000`
+  (`ncols=8`) / `0xc00` (`ncols=6`) with `0` NaN and `NMSE ~ 2.1e-6` live on
+  P100 (`2,936/2,936` `FLASH_ATTN_EXT` tests pass).
 - **Other correctness & build advisories (`P0-2`..`P0-8`):**
   - `0005` (`convert.cu:472`): `conv_vec_t` hardcodes `__align__(16)` for
     `half`/`nv_bfloat16` (8 B payload + 8 B padding UB).

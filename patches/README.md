@@ -5,7 +5,7 @@ Against llama.cpp **`b10660`** (commit `6c84c7d`).
     git checkout b10660
     git am *.patch
 
-The result is already in [`../llama.cpp/`](../llama.cpp) — all 32 patches applied,
+The result is already in [`../llama.cpp/`](../llama.cpp) — all 33 patches applied,
 verified by `../tools/verify-source.sh`.
 
 | patch | scope | effect |
@@ -42,8 +42,9 @@ verified by `../tools/verify-source.sh`.
 | `0030` extract `mmq-gp100.cu` TU + `Q8_0`/`Q4_0` MoE prefill *(fork)* | `__CUDA_ARCH__ == 600` | splits MoE prefill GEMM out of `mmvq-gp100.cu` (`3,966 -> 2,661` lines, `-33%`, parallel TU compile) into `mmq-gp100.{cu,cuh}` and factors pluggable `gp100_mmq_a_loader` (`MXFP4`, `Q8_0`, `Q4_0`; `STACK:0` across all 75 kernels, `MXFP4` `b128` `REG:80`, `Q8_0` `REG:79`, `Q4_0` `REG:78`); `Q4_0` `MUL_MAT_ID` **2.23–4.43x** (up to `14.25 TFLOPS` fused `gate+up`), `Q8_0` **1.77–3.09x** (up to `13.61 TFLOPS` fused `gate+up`), `MXFP4` `gpt-oss:20B` `pp2048` `1,563.2 t/s` / `pp512` `1,366.4 t/s` (zero regression) |
 | `0031` broaden `fattn-gemm.cu` (asymmetric `D/DV`, `softcap`, `mask->ne[3]`) + skip masked KV chunks *(fork)* | `cc < 700` | lifts `K->ne[0] != V->ne[0]` (unlocking MLA `192/128` **2.25–2.30x** up to `11.02 TFLOPS` and `576/512` **2.69–2.78x** up to `14.16 TFLOPS`), adds templated `logit_softcap` (Gemma 2/3 `D=256` **1.84–2.05x** up to `10.83 TFLOPS`, 0 instructions added when `softcap==0`), adds multi-seq `mask->ne[3]` indexing, and skips 100%-`-inf` KV chunks (`gpt-oss:20B` `50%`-masked `kv-unified` **1.98–1.99x** vs `0030` / **2.42–2.59x** vs tile; `SWA-128` **7.35x** vs `0030`; full unmasked parity `+0.09%`) |
 | `0032` GP100 `fattn-tile.cuh` config sweep (`D=64/128/256`) + `Q4_0` `fattn-vec.cuh` `HFMA2` *(fork)* | `__CUDA_ARCH__ == 600` | adds GP100-only `ggml_cuda_fattn_tile_get_config_nvidia_gp100` (9 zero-spill `STACK=0`, `<= 29.2 KB` smem entries swept over 453 configs at `1328 MHz`: `D=64 nc=8` F16 `-3.8%` / `-5.7%` at 32k; `D=128 nc=8` F16 `-11.5%` / `-16.6%` at 32k; `D=128 nc=2/4` Q8_0 `-21.0%`/`-7.5%`; `D=256 nc=4` Q8_0 `-10.8%`, `nc=8` F16 `-4.0%` / Q8_0 `-3.1%`) and extends `0026`'s `HFMA2` `fattn-vec` K-cache path to `Q4_0` with a branchless warp-parallel prologue (`12x` smaller prologue, `0` `frexpf`/`ldexpf`); `gpt-oss:20B` `f16` `tg128 @ d32k` `108.54 -> 109.65 t/s` (`+1.02%`), `q4_0` `tg128` `+2.9%` (`d0`) to **`+7.7%` (`d32k`: `62.14 -> 66.90 t/s`)**, `Q4_0` `fattn-vec` standalone up to **1.48x**; max audited smem `32,256 B <= 48 KB`, `2,936/2,936` `FLASH_ATTN_EXT` pass |
+| `0033` fix `fattn-vec.cuh` `KQ` shared-memory OOB (`D=64`, `ncols > 4`, `P0-1`) *(fork)* | all architectures | sizes `ne_KQ = ncols * (D > nthreads ? D : nthreads)` so `KQ[j*nthreads + tid]` no longer overruns `KQ[512]` by `1,024–2,048 B` and clobbers `Q_h2_s`/`Q_off_s`/`Q_post_s`/`KQ_max_shared` on `D=64, gqa ∈ {6, 8}` quantized-KV decode (`Q_h2_s` moves to `0x1000` / `0xc00`, `SHARED=7,712 B / 5,792 B`, zero occupancy loss); live P100 `nkv=4096` `NaN` drops from `4,096/4,096` (`gqa=8 q4_0`), `2,944/3,072` (`gqa=6 q4_0`), and `3,904/4,096` (`gqa=8 q8_0 TILE=0`) to **`0 NaN`** (`NMSE ~ 1.7–2.2e-6`); `2,936/2,936` `FLASH_ATTN_EXT` pass |
 
-See [`../docs/mxfp4-and-gpt-oss.md`](../docs/mxfp4-and-gpt-oss.md) for the full write-up of fork patches `0021`–`0032` and [`../docs/negative-results.md`](../docs/negative-results.md) for negative results.
+See [`../docs/mxfp4-and-gpt-oss.md`](../docs/mxfp4-and-gpt-oss.md) for the full write-up of fork patches `0021`–`0033` and [`../docs/negative-results.md`](../docs/negative-results.md) for negative results.
 
 `0005` targets the f32<->f16 conversions that feed the cuBLAS prefill path.
 `convert_unary` handles arbitrary strides one element per thread, and the
