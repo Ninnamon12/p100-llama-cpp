@@ -1,0 +1,395 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ninnamon12 <ninnemanb@icloud.com>
+Date: Wed, 30 Dec 2026 21:25:00 -0600
+Subject: [PATCH] CUDA: GP100 direct-LDS helper for staged MMVQ kernels
+
+Port patch 0027's __shared__ address-space fix to the remaining five staged
+GP100 (sm_60) MMVQ kernels in mmvq-gp100.cu (and unify gp100_mmvq_b32 on
+the same helper):
+- Factor gp100_lds_reader (__device__ __forceinline__) operating on
+  const uint32_t * stage_u32 + integer byte offset (no uintptr_t cast on
+  __shared__ pointers), providing u32/u64/u16_even and streaming
+  d_and_seed/next_u32_p2 (using __funnelshift_rc to reuse w0 and cut one
+  LDS per row in b32/b32_nc).
+- Replace (uintptr_t) bb casts in gp100_mmvq_q6_K, gp100_mmvq_q6_K_nc,
+  gp100_mmvq_q3_K, gp100_mmvq_b32_nc, and gp100_mmvq_q3_K_nc (and reuse
+  gp100_lds_reader in gp100_mmvq_b32). All device code stays guarded to
+  __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL with zero behavior change off GP100.
+- Update multi-column dispatch based on post-0029 perf measurements
+  (4096x14336 vs GGML_CUDA_GP100_MMVQ_DISABLE=1):
+  * Unlock Q6_K_nc for 5..8 columns (now beats generic int8 across 2..8:
+    n=5 232.2 vs 384.6 us = 1.66x, n=8 502.7 vs 545.1 us = 1.08x).
+  * Enable IQ4_NL_nc for 2..3 columns on large matrices (ne[1] >= 2048;
+    n=2 108.8 vs 127.5 us = +17.2%, n=3 124.6 vs 158.4 us = +27.2%),
+    instantiating only NC=2,3 and keeping 4..8 columns on generic int8
+    (where cross-row activation CSE breaks and generic wins 189 vs 262 us).
+
+Verified on 1x Tesla P100-PCIE-16GB (CUDA 12.4.1, driver 580.196.07):
+- cuobjdump -sass: 0 generic LD.E across all 5+1 staged kernels (down from
+  14-112 in q6_K, 56 in q6_K_nc, 12-192 in q3_K, 48 in q3_K_nc, 44 in
+  b32_nc); 0 shared-memory LEA.HI.X; pure 32-bit LDS (52 in q6_K_nc, 40 in
+  q3_K_nc, 36 in b32_nc Q8_0, 20 in b32_nc IQ4_NL).
+- Register / stack reductions:
+  * gp100_mmvq_q6_K<8,false>: REG 202 -> 137 (-65), <4,false>: 121 -> 91
+  * gp100_mmvq_q6_K_nc<4,6>:  REG 254 -> 208 (-46)
+  * gp100_mmvq_q3_K<8,false>: REG 128 -> 119, <2,true>: 96 -> 80
+  * gp100_mmvq_q3_K_nc<4,4>:  REG 203 -> 168; <4,6>: STACK 8 -> 0;
+    <4,8>: STACK 80 -> 48
+  * gp100_mmvq_b32_nc<Q8_0>:  NC=2 136 -> 128, NC=5 176 -> 168,
+    NC=7 214 -> 181, NC=8 218 -> 214
+- test-backend-ops test: MUL_MAT (q6_K|q3_K|q8_0|iq4_nl) 145/145 OK,
+  MUL_MAT_VEC_FUSION 446/446 OK.
+- test-backend-ops perf MUL_MAT (4096x14336, 0028 -> 0029):
+  q6_K:   n=1 142.25 -> 127.44 us (+11.6%), n=2 165.80 -> 142.22 (+16.6%),
+          n=4 217.36 -> 197.42 (+10.1%), n=5 384.64 -> 232.18 (+65.7%),
+          n=8 544.39 -> 502.70 (+8.3%)
+  q3_K:   n=1 111.82 ->  98.65 us (+13.4%), n=2 137.72 -> 124.95 (+10.2%),
+          n=4 236.67 -> 228.93 (+3.4%),  n=8 412.12 -> 358.11 (+15.1%)
+  q8_0:   n=1 115.60 -> 115.60 us (HBM2),   n=2 134.60 -> 132.33 (+1.7%),
+          n=4 251.77 -> 237.45 (+6.0%),  n=8 515.11 -> 502.68 (+2.5%)
+  iq4_nl: n=1  74.29 ->  71.27 us (+4.2%),  n=2 127.20 -> 108.75 (+17.0%),
+          n=3 158.41 -> 124.55 (+27.2%)
+---
+ ggml/src/ggml-cuda/mmvq-gp100.cu | 205 ++++++++++++++++++++++-----------------
+ 1 file changed, 115 insertions(+), 90 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq-gp100.cu b/ggml/src/ggml-cuda/mmvq-gp100.cu
+index d467e75..14b67b9 100644
+--- a/ggml/src/ggml-cuda/mmvq-gp100.cu
++++ b/ggml/src/ggml-cuda/mmvq-gp100.cu
+@@ -555,6 +555,54 @@ static __device__ __forceinline__ float gp100_s8_f(const uint32_t w, const int s
+     return __int_as_float(__byte_perm(w ^ 0x80808080u, 0x4B000000u, 0x7650 | sel)) - 8388736.f;
+ }
+ 
++// Direct-LDS unaligned reader over a 16-byte-aligned __shared__ staging buffer.
++// Indexing stage_u32 with integer word offsets (never casting a __shared__ pointer through
++// uintptr_t) preserves the __shared__ address space so nvcc emits pure 32-bit LDS instead
++// of generic 64-bit LD.E + LEA.HI.X.
++struct gp100_lds_reader {
++    const uint32_t * s_u32;
++    int              widx;
++    uint32_t         shf;
++
++    __device__ __forceinline__ gp100_lds_reader(const uint32_t * stage_u32, const int byte_off)
++        : s_u32(stage_u32), widx(byte_off >> 2), shf((uint32_t) ((byte_off & 3) * 8)) {}
++
++    // 4 unaligned bytes at a 4-byte-aligned offset relative to byte_off.
++    __device__ __forceinline__ uint32_t u32(const int rel_byte_off = 0) const {
++        const int o = widx + (rel_byte_off >> 2);
++        return __funnelshift_r(s_u32[o], s_u32[o + 1], shf);
++    }
++
++    // 8 unaligned bytes at a 4-byte-aligned offset relative to byte_off (3 LDS, 2 SHF.R).
++    __device__ __forceinline__ uint2 u64(const int rel_byte_off = 0) const {
++        const int o = widx + (rel_byte_off >> 2);
++        const uint32_t w0 = s_u32[o + 0];
++        const uint32_t w1 = s_u32[o + 1];
++        const uint32_t w2 = s_u32[o + 2];
++        return make_uint2(__funnelshift_r(w0, w1, shf), __funnelshift_r(w1, w2, shf));
++    }
++
++    // 2 bytes at a 4-byte-aligned offset relative to an even byte_off (1 LDS, 0 SHF.R).
++    __device__ __forceinline__ uint16_t u16_even(const int rel_byte_off = 0) const {
++        return (uint16_t) ((s_u32[widx + (rel_byte_off >> 2)] >> shf) & 0xFFFFu);
++    }
++
++    // Even-aligned 2-byte fp16 scale at byte_off + 0, returning the containing word to seed
++    // streaming reads starting at byte_off + 2 without reloading s_u32[widx].
++    __device__ __forceinline__ half d_and_seed(uint32_t & seed) const {
++        seed = s_u32[widx];
++        return __ushort_as_half((unsigned short) ((seed >> shf) & 0xFFFFu));
++    }
++
++    // Stream word k (0-indexed) starting at byte_off + 2, updating prev in place (1 LDS, 1 SHF.R.C).
++    __device__ __forceinline__ uint32_t next_u32_p2(uint32_t & prev, const int k) const {
++        const uint32_t next = s_u32[widx + k + 1];
++        const uint32_t val  = __funnelshift_rc(prev, next, shf + 16u);
++        prev = next;
++        return val;
++    }
++};
++
+ // Q6_K: 210-byte blocks are only 2-byte aligned, so 32-bit loads straight from global memory are both
+ // scattered and many (13 per thread per block: 329 GB/s). Instead, a warp's 4 consecutive blocks of a row
+ // (840 contiguous bytes) are staged with coalesced 16-byte loads into a per-warp shared buffer, and each
+@@ -635,18 +683,12 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_q6_K(
+ 
+ #pragma unroll
+         for (int r = 0; r < RT; r++) {
+-            const uint8_t  * bb  = (const uint8_t *) &stage[warp][r][0] + m[r] + 210 * g; // this group's block
+-            const uint32_t * w   = (const uint32_t *) ((uintptr_t) bb & ~(uintptr_t) 3);
+-            const uint32_t   shf = ((uintptr_t) bb & 3) * 8;
+-            auto ld8 = [&](const int byteoff) {
+-                const uint32_t * q = w + byteoff / 4;
+-                return make_uint2(__funnelshift_r(q[0], q[1], shf), __funnelshift_r(q[1], q[2], shf));
+-            };
+-            const uint2    L0 = ld8(64 * n + 8 * c);
+-            const uint2    L1 = ld8(64 * n + 32 + 8 * c);
+-            const uint2    QH = ld8(128 + 32 * n + 8 * c);
+-            const uint2    SC = ld8(192 + 8 * n);
+-            const uint32_t DW = __funnelshift_r(w[52], w[53], shf); // d at byte 208
++            const gp100_lds_reader lds((const uint32_t *) &stage[warp][r][0], m[r] + 210 * g); // this group's block
++            const uint2 L0 = lds.u64(64 * n + 8 * c);
++            const uint2 L1 = lds.u64(64 * n + 32 + 8 * c);
++            const uint2 QH = lds.u64(128 + 32 * n + 8 * c);
++            const uint2 SC = lds.u64(192 + 8 * n);
++            const half  dh = __ushort_as_half(lds.u16_even(208)); // d at byte 208
+ 
+             half2 acc[4];
+ #pragma unroll
+@@ -681,7 +723,7 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_q6_K(
+                 s = fmaf(sc[mm], fmaf(__half2float(__hadd(__low2half(acc[mm]), __high2half(acc[mm]))), rs[mm], so[mm]), s);
+             }
+             if (act) {
+-                sum[r] = fmaf(__half2float(__ushort_as_half((unsigned short) (DW & 0xFFFF))), s, sum[r]);
++                sum[r] = fmaf(__half2float(dh), s, sum[r]);
+             }
+         }
+     }
+@@ -778,18 +820,12 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_q6_K_nc(
+         }
+ #pragma unroll
+         for (int r = 0; r < RT; r++) {
+-            const uint8_t  * bb  = (const uint8_t *) &stage[warp][r][0] + m[r] + 210 * g; // this group's block
+-            const uint32_t * w   = (const uint32_t *) ((uintptr_t) bb & ~(uintptr_t) 3);
+-            const uint32_t   shf = ((uintptr_t) bb & 3) * 8;
+-            auto ld8 = [&](const int byteoff) {
+-                const uint32_t * q = w + byteoff / 4;
+-                return make_uint2(__funnelshift_r(q[0], q[1], shf), __funnelshift_r(q[1], q[2], shf));
+-            };
+-            const uint2    L0 = ld8(64 * n + 8 * c4);
+-            const uint2    L1 = ld8(64 * n + 32 + 8 * c4);
+-            const uint2    QH = ld8(128 + 32 * n + 8 * c4);
+-            const uint2    SC = ld8(192 + 8 * n);
+-            const uint32_t DW = __funnelshift_r(w[52], w[53], shf);
++            const gp100_lds_reader lds((const uint32_t *) &stage[warp][r][0], m[r] + 210 * g); // this group's block
++            const uint2 L0 = lds.u64(64 * n + 8 * c4);
++            const uint2 L1 = lds.u64(64 * n + 32 + 8 * c4);
++            const uint2 QH = lds.u64(128 + 32 * n + 8 * c4);
++            const uint2 SC = lds.u64(192 + 8 * n);
++            const half  dh = __ushort_as_half(lds.u16_even(208));
+ 
+             uint32_t wv[4][4]; // [run mm][2k + half]: this row's 32 weights as subnormal half2
+             const uint32_t l0w[2] = {L0.x, L0.y};
+@@ -810,7 +846,7 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_q6_K_nc(
+                 }
+             }
+             const float sc[4] = {gp100_s8_f(SC.x, i0), gp100_s8_f(SC.x, i0 + 2), gp100_s8_f(SC.y, i0), gp100_s8_f(SC.y, i0 + 2)};
+-            const float dd = __half2float(__ushort_as_half((unsigned short) (DW & 0xFFFF)));
++            const float dd = __half2float(dh);
+ #pragma unroll
+             for (int c = 0; c < NC; c++) {
+                 const uint4 * yp = (const uint4 *) (y + (int64_t) c * K + sbc * 256 + 128 * n + 8 * c4);
+@@ -933,17 +969,13 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_q3_K(
+ 
+ #pragma unroll
+         for (int r = 0; r < RT; r++) {
+-            const uint8_t  * bb  = (const uint8_t *) &stage[warp][r][0] + m[r] + BS * g; // this group's block
+-            const uint32_t * w   = (const uint32_t *) ((uintptr_t) bb & ~(uintptr_t) 3);
+-            const uint32_t   shf = ((uintptr_t) bb & 3) * 8;
+-            auto ld4 = [&](const int byteoff) { // 4 bytes at a 2-aligned offset
+-                const uint32_t * q = w + byteoff / 4;
+-                return __funnelshift_r(q[0], q[1], shf);
+-            };
+-            const uint32_t QS[2] = {ld4(32 + 32 * n + 8 * c), ld4(32 + 32 * n + 8 * c + 4)};
+-            const uint32_t HM[2] = {ld4(8 * c), ld4(8 * c + 4)};
+-            const uint32_t A = ld4(96), B = ld4(100), C = ld4(104);
+-            const uint32_t DW = ld4(108);
++            const gp100_lds_reader lds((const uint32_t *) &stage[warp][r][0], m[r] + BS * g); // this group's block
++            const uint2 qs2 = lds.u64(32 + 32 * n + 8 * c);
++            const uint2 hm2 = lds.u64(8 * c);
++            const uint32_t QS[2] = {qs2.x, qs2.y};
++            const uint32_t HM[2] = {hm2.x, hm2.y};
++            const uint32_t A  = lds.u32(96), B = lds.u32(100), C = lds.u32(104);
++            const half     dh = __ushort_as_half(lds.u16_even(108));
+             const uint32_t W0 = ((A >> sA) & 0x0F0F0F0Fu) | (((C >> sC0) & 0x03030303u) << 4); // sub-blocks 8n + 0..3
+             const uint32_t W1 = ((B >> sA) & 0x0F0F0F0Fu) | (((C >> sC1) & 0x03030303u) << 4); // sub-blocks 8n + 4..7
+ 
+@@ -973,7 +1005,7 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_q3_K(
+                 s = fmaf(sc[j], fmaf(__half2float(__hadd(__low2half(acc[j]), __high2half(acc[j]))), rs[j], so[j]), s);
+             }
+             if (act) {
+-                sum[r] = fmaf(__half2float(__ushort_as_half((unsigned short) (DW & 0xFFFF))), s, sum[r]);
++                sum[r] = fmaf(__half2float(dh), s, sum[r]);
+             }
+         }
+     }
+@@ -1069,36 +1101,23 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_b32(
+ 
+ #pragma unroll
+         for (int r = 0; r < RT; r++) {
+-            // Direct __shared__ indexing preserves LDS address space (avoids generic LD.E + LEA.HI.X).
+-            const uint32_t * s_u32 = (const uint32_t *) &stage[warp][r][0];
+-            const int      boff = m[r] + BS * lane; // always even (BS = 18 or 34, mis even)
+-            const int      widx = boff >> 2;
+-            const uint32_t shf  = (uint32_t) ((boff & 3) * 8); // 0 or 16
+-            const uint32_t w0   = s_u32[widx];
+-            const half     d    = __ushort_as_half((unsigned short) ((w0 >> shf) & 0xFFFFu));
+-            // qs start 2 bytes after d: word offset widx + (shf ? 1 : 0), shift (shf ? 0 : 16)
+-            const int      qo   = widx + (shf ? 1 : 0);
+-            const uint32_t qsh  = shf ? 0u : 16u;
++            const gp100_lds_reader lds((const uint32_t *) &stage[warp][r][0], m[r] + BS * lane); // always even (BS = 18 or 34)
++            uint32_t prev;
++            const half d = lds.d_and_seed(prev);
+             half2 acc = __float2half2_rn(0.0f);
+             if constexpr (type == GGML_TYPE_Q8_0) {
+-                uint32_t prev = s_u32[qo];
+ #pragma unroll
+                 for (int k = 0; k < 8; k++) {
+-                    const uint32_t next = s_u32[qo + k + 1];
+-                    const uint32_t q    = __funnelshift_r(prev, next, qsh) ^ 0x80808080u; // q + 128, per byte
+-                    prev = next;
++                    const uint32_t q  = lds.next_u32_p2(prev, k) ^ 0x80808080u; // q + 128, per byte
+                     const uint32_t p0 = __byte_perm(q, 0, 0x4140);
+                     const uint32_t p1 = __byte_perm(q, 0, 0x4342);
+                     acc = __hfma2(*(const half2 *) &p0, Y[2*k + 0], acc);
+                     acc = __hfma2(*(const half2 *) &p1, Y[2*k + 1], acc);
+                 }
+             } else { // IQ4_NL: qs[j] low nibble = weight j, high = weight j+16 (same as an IQ4_XS sub-block)
+-                uint32_t prev = s_u32[qo];
+ #pragma unroll
+                 for (int k = 0; k < 4; k++) {
+-                    const uint32_t next = s_u32[qo + k + 1];
+-                    const uint32_t q  = __funnelshift_r(prev, next, qsh);
+-                    prev = next;
++                    const uint32_t q  = lds.next_u32_p2(prev, k);
+                     const uint32_t qx = q ^ 0x88888888u;
+                     const uint32_t S  = ((q >> 1) & 0x44444444u) | 0x32103210u;
+                     const uint32_t v0 = gp100_prmt(gp100_prmt(T0, T1, q),       gp100_prmt(T2, T3, qx),       S);
+@@ -1191,9 +1210,10 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_b32(
+ #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+ }
+ 
+-// Q8_0 (and IQ4_NL, not dispatched: slower than the generic kernel) with 2..8 columns: gp100_mmvq_b32's staging, each lane's block unpacked ONCE into 16 half2 registers,
+-// then every column FMA'd against them. Activation reads use a clamped block index so they are unconditional (and
+-// identical for every row, so they are loaded once per column; see gp100_mmvq_q6_K_nc); `act` gates only the sum.
++// Q8_0 (2..8 cols) and IQ4_NL (2..3 cols) on large matrices: gp100_mmvq_b32's staging, each lane's block unpacked
++// ONCE into 16 half2 registers, then every column FMA'd against them. Activation reads use a clamped block index so
++// they are unconditional (and identical for every row, so they are loaded once per column when registers allow; see
++// gp100_mmvq_q6_K_nc); `act` gates only the sum.
+ template <ggml_type type, int R, int KS, int NC>
+ static __global__ void __launch_bounds__(128) gp100_mmvq_b32_nc(
+         const void * __restrict__ vW, const half * __restrict__ y, const float2 * __restrict__ ys,
+@@ -1259,24 +1279,21 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_b32_nc(
+ 
+ #pragma unroll
+         for (int r = 0; r < R; r++) {
+-            const uint8_t  * bb  = (const uint8_t *) &stage[warp][r][0] + m[r] + BS * lane;
+-            const uint32_t * w   = (const uint32_t *) ((uintptr_t) bb & ~(uintptr_t) 3);
+-            const uint32_t   shf = ((uintptr_t) bb & 3) * 8;
+-            const half       d   = __ushort_as_half((unsigned short) (__funnelshift_r(w[0], w[1], shf) & 0xFFFF));
+-            const int      qo  = (shf + 16) / 32;
+-            const uint32_t qsh = (shf + 16) % 32;
++            const gp100_lds_reader lds((const uint32_t *) &stage[warp][r][0], m[r] + BS * lane);
++            uint32_t prev;
++            const half d = lds.d_and_seed(prev);
+             uint32_t wv[16]; // this lane's 32 weights (+128) as subnormal half2, in y order
+             if constexpr (type == GGML_TYPE_Q8_0) {
+ #pragma unroll
+                 for (int k = 0; k < 8; k++) {
+-                    const uint32_t q = __funnelshift_r(w[qo + k], w[qo + k + 1], qsh) ^ 0x80808080u;
++                    const uint32_t q = lds.next_u32_p2(prev, k) ^ 0x80808080u;
+                     wv[2*k + 0] = __byte_perm(q, 0, 0x4140);
+                     wv[2*k + 1] = __byte_perm(q, 0, 0x4342);
+                 }
+             } else {
+ #pragma unroll
+                 for (int k = 0; k < 4; k++) {
+-                    const uint32_t q  = __funnelshift_r(w[qo + k], w[qo + k + 1], qsh);
++                    const uint32_t q  = lds.next_u32_p2(prev, k);
+                     const uint32_t qx = q ^ 0x88888888u;
+                     const uint32_t S  = ((q >> 1) & 0x44444444u) | 0x32103210u;
+                     const uint32_t v0 = gp100_prmt(gp100_prmt(T0, T1, q),       gp100_prmt(T2, T3, qx),       S);
+@@ -1435,17 +1452,13 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_q3_K_nc(
+ 
+ #pragma unroll
+         for (int r = 0; r < R; r++) {
+-            const uint8_t  * bb  = (const uint8_t *) &stage[warp][r][0] + m[r] + BS * g;
+-            const uint32_t * w   = (const uint32_t *) ((uintptr_t) bb & ~(uintptr_t) 3);
+-            const uint32_t   shf = ((uintptr_t) bb & 3) * 8;
+-            auto ld4 = [&](const int byteoff) {
+-                const uint32_t * q = w + byteoff / 4;
+-                return __funnelshift_r(q[0], q[1], shf);
+-            };
+-            const uint32_t QS[2] = {ld4(32 + 32 * n + 8 * c), ld4(32 + 32 * n + 8 * c + 4)};
+-            const uint32_t HM[2] = {ld4(8 * c), ld4(8 * c + 4)};
+-            const uint32_t A = ld4(96), B = ld4(100), C = ld4(104);
+-            const uint32_t DW = ld4(108);
++            const gp100_lds_reader lds((const uint32_t *) &stage[warp][r][0], m[r] + BS * g);
++            const uint2 qs2 = lds.u64(32 + 32 * n + 8 * c);
++            const uint2 hm2 = lds.u64(8 * c);
++            const uint32_t QS[2] = {qs2.x, qs2.y};
++            const uint32_t HM[2] = {hm2.x, hm2.y};
++            const uint32_t A  = lds.u32(96), B = lds.u32(100), C = lds.u32(104);
++            const half     dh = __ushort_as_half(lds.u16_even(108));
+             const uint32_t W0 = ((A >> sA) & 0x0F0F0F0Fu) | (((C >> sC0) & 0x03030303u) << 4);
+             const uint32_t W1 = ((B >> sA) & 0x0F0F0F0Fu) | (((C >> sC1) & 0x03030303u) << 4);
+ 
+@@ -1461,7 +1474,7 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_q3_K_nc(
+             }
+             const float sc[4] = {gp100_byte_f(W0, i0) - 32.0f, gp100_byte_f(W0, i0 + 2) - 32.0f,
+                                  gp100_byte_f(W1, i0) - 32.0f, gp100_byte_f(W1, i0 + 2) - 32.0f};
+-            const float dd = __half2float(__ushort_as_half((unsigned short) (DW & 0xFFFF)));
++            const float dd = __half2float(dh);
+ #pragma unroll
+             for (int cc = 0; cc < NC; cc++) {
+                 const uint4 * yp = (const uint4 *) (y + (int64_t) cc * K + sbc * 256 + 128 * n + 8 * c);
+@@ -1891,20 +1904,23 @@ bool ggml_cuda_gp100_mmvq_supported(const int cc, const ggml_tensor * src0, cons
+         default:
+             return false;
+     }
+-    // 1 column (all types above), or 2..8 columns (Q4_K/Q5_K/IQ4_XS, no fusion). The columns are either src1's
+-    // rows (ne[1]) or, for one-token-per-sequence batches shaped [K, 1, n_seqs] (qwen35's ssm_out), its ne[2].
++    // 1 column (all types above), or 2..8 columns (no fusion; Q8_0/IQ4_NL large matrices only, IQ4_NL 2..3 cols).
++    // The columns are either src1's rows (ne[1]) or, for one-token-per-sequence batches shaped [K, 1, n_seqs]
++    // (qwen35's ssm_out), its ne[2].
+     const int64_t ncols = gp100_ncols(src1);
+     if (ncols < 1 || ncols > 8 || gp100_ncols(dst) != ncols || src1->ne[1] != dst->ne[1] ||
+         (ncols > 1 && (fusion || (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K &&
+-                                  src0->type != GGML_TYPE_IQ4_XS &&
+-                                  src0->type != GGML_TYPE_Q3_K && !(src0->type == GGML_TYPE_Q8_0 && src0->ne[1] >= 2048) &&
+-                                  !(src0->type == GGML_TYPE_Q6_K && ncols <= 4))))) {
++                                  src0->type != GGML_TYPE_IQ4_XS && src0->type != GGML_TYPE_Q6_K &&
++                                  src0->type != GGML_TYPE_Q3_K &&
++                                  !(src0->type == GGML_TYPE_Q8_0 && src0->ne[1] >= 2048) &&
++                                  !(src0->type == GGML_TYPE_IQ4_NL && src0->ne[1] >= 2048 && ncols <= 3))))) {
+         // Multi-column Q8_0 takes large matrices only: at 4 columns it wins there (0.178 -> 0.085 ms) but the
+-        // 24-row alpha/beta projections run only 24 blocks and lose (8 -> 10 us each). IQ4_NL stays generic: its
+-        // multi-column kernel measured 0.96 vs 0.85 ms at 4 columns with 1, 2 or 4 rows per warp.
+-        // Q6_K's multi-column kernel (gp100_mmvq_q6_K_nc) loses to the generic int8 path at 5 columns in situ
+-        // (7.68 vs 6.18 ms per MTP verify batch) but wins at 4 concurrent sequences (batched decode 73.1 -> 74.2
+-        // tok/s aggregate), so it takes 2..4 columns only
++        // 24-row alpha/beta projections run only 24 blocks and lose (8 -> 10 us each).
++        // With direct-LDS staging (patch 0029), Q6_K_nc now beats generic int8 across 2..8 columns (4096x14336:
++        // n=5 232 vs 385 us, 1.66x; n=8 495 vs 545 us, 1.10x), so Q6_K takes all 2..8 columns.
++        // IQ4_NL_nc wins at 2..3 columns on large matrices (109 vs 127 us at n=2, 125 vs 158 us at n=3, where
++        // activation LDGs stay CSE'd across rows), then loses at 4..8 columns (262 vs 189 us at n=4) when
++        // register pressure breaks cross-row activation CSE, so IQ4_NL takes 2..3 columns only.
+         return false;
+     }
+     const bool is_b32 = src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_IQ4_NL;
+@@ -2064,7 +2080,7 @@ static void gp100_launch_nc(const void * W, const half * y, const float2 * ys, c
+         gp100_mmvq_q6_K_nc<R, NC><<<nblocks, 128, 0, stream>>>(W, y, ys, s16, dst, nrows, nsb, stride_row, stride_dst);
+     } else if constexpr (type == GGML_TYPE_Q3_K) {
+         gp100_mmvq_q3_K_nc<R, NC><<<nblocks, 128, 0, stream>>>(W, y, ys, s16, dst, nrows, nsb, stride_row, stride_dst);
+-    } else if constexpr (type == GGML_TYPE_Q8_0) {
++    } else if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL) {
+         // short matrices split K over the block's 4 warps (as gp100_mmvq_b32 does), long ones take 2 rows per warp
+         // large matrices only (the support gate keeps short ones on the generic kernel); 4 rows per warp
+         // (in situ at 4 columns: R=1 0.133, R=2 0.122, R=4 0.085 ms)
+@@ -2100,6 +2116,15 @@ static void gp100_dispatch_nc(const ggml_type type, const void * W, const half *
+         case GGML_TYPE_Q6_K: gp100_dispatch_nc_t<GGML_TYPE_Q6_K>(W, y, ys, s16, dst, nrows, nsb, stride_row, ncols, stride_dst, stream); break;
+         case GGML_TYPE_Q3_K: gp100_dispatch_nc_t<GGML_TYPE_Q3_K>(W, y, ys, s16, dst, nrows, nsb, stride_row, ncols, stride_dst, stream); break;
+         case GGML_TYPE_Q8_0: gp100_dispatch_nc_t<GGML_TYPE_Q8_0>(W, y, ys, s16, dst, nrows, nsb, stride_row, ncols, stride_dst, stream); break;
++        case GGML_TYPE_IQ4_NL:
++            if (ncols == 2) {
++                gp100_launch_nc<GGML_TYPE_IQ4_NL, 2>(W, y, ys, s16, dst, nrows, nsb, stride_row, stride_dst, stream);
++            } else if (ncols == 3) {
++                gp100_launch_nc<GGML_TYPE_IQ4_NL, 3>(W, y, ys, s16, dst, nrows, nsb, stride_row, stride_dst, stream);
++            } else {
++                GGML_ABORT("GP100 multi-column IQ4_NL MMVQ supports 2..3 columns");
++            }
++            break;
+         default: GGML_ABORT("no GP100 multi-column kernel for this type");
+     }
+ }
