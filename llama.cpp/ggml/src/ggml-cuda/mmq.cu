@@ -1,6 +1,6 @@
 #include "common.cuh"
 #include "mmq.cuh"
-#include "mmvq-gp100.cuh"
+#include "mmq-gp100.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -103,8 +103,8 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(        nb0        == ts_dst);
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
-    if (ggml_cuda_gp100_mmq_mxfp4_supported(cc, src0, src1, ids, dst)) {
-        ggml_cuda_gp100_mmq_mxfp4(ctx, src0, src1, ids, dst);
+    if (ggml_cuda_gp100_mmq_supported(cc, src0, src1, ids, dst)) {
+        ggml_cuda_gp100_mmq(ctx, src0, src1, ids, dst);
         return;
     }
 

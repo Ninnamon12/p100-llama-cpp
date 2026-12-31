@@ -30,6 +30,7 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
+#include "ggml-cuda/mmq-gp100.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/mmvq-gp100.cuh"
@@ -4286,8 +4287,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (op == GGML_OP_MUL_MAT_ID) {
                 const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
                 if (src1->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc) &&
-                    ggml_cuda_gp100_mmq_mxfp4_supported(cc, src0, src1, ids, glu, &fusion_data)) {
-                    ggml_cuda_gp100_mmq_mxfp4(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                    ggml_cuda_gp100_mmq_supported(cc, src0, src1, ids, glu, &fusion_data)) {
+                    ggml_cuda_gp100_mmq(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                     fused_mul_mat_vec = true;
                     fused_node_count  = 5;
                     break;
@@ -4334,8 +4335,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (op == GGML_OP_MUL_MAT_ID) {
                 const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
                 if (src1->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc) &&
-                    ggml_cuda_gp100_mmq_mxfp4_supported(cc, src0, src1, ids, glu, &fusion_data)) {
-                    ggml_cuda_gp100_mmq_mxfp4(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                    ggml_cuda_gp100_mmq_supported(cc, src0, src1, ids, glu, &fusion_data)) {
+                    ggml_cuda_gp100_mmq(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                     fused_mul_mat_vec = true;
                     fused_node_count  = 3;
                     break;
@@ -4682,8 +4683,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (op == GGML_OP_MUL_MAT_ID) {
             const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
             if (src1->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc) &&
-                ggml_cuda_gp100_mmq_mxfp4_supported(cc, src0, src1, ids, bias_node, &fusion_data)) {
-                ggml_cuda_gp100_mmq_mxfp4(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
+                ggml_cuda_gp100_mmq_supported(cc, src0, src1, ids, bias_node, &fusion_data)) {
+                ggml_cuda_gp100_mmq(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 2;
                 break;
