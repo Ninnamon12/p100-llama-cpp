@@ -283,8 +283,11 @@ switches, and negative results:
   at `1328 MHz` (`D=64 nc=8` F16 `-3.8%` geomean / `-5.7%` at 32k; `D=128 nc=8` F16
   `-11.5%` / `-16.6%` at 32k; `D=128 nc=2/4` Q8_0 `-21.0%`/`-7.5%`; `D=256 nc=4` Q8_0
   `-10.8%`, `nc=8` F16 `-4.0%` / Q8_0 `-3.1%`) and extends `0026`'s `sm_60` `HFMA2`
-  `fattn-vec.cuh` K-cache path to `Q4_0` (`-9.8%` to `-32.3%`, up to **1.48x**;
-  `2,936/2,936` `FLASH_ATTN_EXT` pass).
+  `fattn-vec.cuh` K-cache path to `Q4_0` with a branchless warp-parallel prologue (`12x`
+  smaller prologue, `0` `frexpf`/`ldexpf`). End-to-end `gpt-oss:20B`: `f16` `tg128 @ d32k`
+  `108.54 -> 109.65 t/s` (`+1.02%`), `q4_0` `tg128` `+2.9%` (`d0`) to **`+7.7%` (`d32k`:
+  `62.14 -> 66.90 t/s`)**; standalone `Q4_0` `fattn-vec` up to **1.48x**; `2,936/2,936`
+  `FLASH_ATTN_EXT` pass.
 
 `0001` and `0002` are 61 added lines across two files: one architecture-neutral,
 the other guarded to GP100 and byte-identical SASS on every other card. `0003` and

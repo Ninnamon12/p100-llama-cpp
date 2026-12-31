@@ -1,12 +1,12 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Ninnamon12 <ninnemanb@icloud.com>
-Date: Thu, 31 Dec 2026 08:05:00 -0600
+Date: Thu, 31 Dec 2026 08:40:00 -0600
 Subject: [PATCH] CUDA: GP100 tune fattn-tile configs (D=64/128/256) and add
  Q4_0 fattn-vec HFMA2 path
 
 Sweep and tune GP100 (sm_60) FlashAttention tile parameters for D = 64,
 128, 256 in fattn-tile.cuh, and extend patch 0026's sm_60 HFMA2 K-cache
-path in fattn-vec.cuh to Q4_0:
+path in fattn-vec.cuh to Q4_0 with a branchless warp-parallel prologue:
 
 1. GP100-guarded fattn-tile config table (fattn-tile.cuh):
    - Add ggml_cuda_fattn_tile_get_config_nvidia_gp100(DKQ, DV, ncols)
@@ -31,12 +31,20 @@ path in fattn-vec.cuh to Q4_0:
      * (256, 256,  4): (128, 3,  32, 256) [18,944 B, REG 143/162, 3 blk]
      * (256, 256,  8): (256, 3,  32,  64) [ 8,960 B, REG 80/80, 3 blk/SM]
 
-2. Q4_0 HFMA2 K-cache fallback (fattn-vec.cuh):
+2. Q4_0 HFMA2 K-cache fallback + branchless prologue (fattn-vec.cuh):
    - Generalize 0026's sm_60-only gp100_q8_fp16 path to gp100_q_fp16
      covering both GGML_TYPE_Q8_0 (bias -128.0f) and GGML_TYPE_Q4_0
      (bias -8.0f, unsigned nibble unpack via ((uint32_t)v >> shift) &
      0x0F0F0F0Fu into subnormal half2 HFMA2), replacing emulated dp4a
      for all non-GQA-6 Q4_0 KV decode shapes.
+   - Replace frexpf()/ldexpf() in the gp100_q_fp16 prologue with exact
+     branchless IEEE-754 exponent bit-shifts and distribute ncols across
+     warps when gp100_q_in_smem is active (mirroring Q_q8_1). On D=64
+     ncols=8 Q4_0 this shrinks the prologue 12x (26.7 KB -> 2.23 KB,
+     smaller than stock 2.68 KB), cuts total SASS 15,013 -> 11,684 lines
+     (828 lines smaller than 0031), cuts branches 193 -> 45, removes
+     200 MUFU.EX2 calls, and eliminates the short-KV/SWA prologue tax
+     (turning gpt-oss:20B q4_0 d0 from -11.1% regression into +2.9% win).
    - Silence unused-variable warnings for Q_h2/Q_off/Q_post on non-sm_60
      targets.
 
@@ -46,9 +54,7 @@ Verified on 1x Tesla P100-PCIE-16GB (CUDA 12.4.1, sm_60):
   STACK = 0 across all 9 tuned tile shapes (F16, Q8_0, and softcap).
 - Cross-arch compile check: fattn-tile and fattn-vec compile cleanly
   for sm_61 and sm_70.
-- test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT:
-  * default (GGML_CUDA_FA_GEMM=1): 2936/2936 passed
-  * GGML_CUDA_FA_GEMM=0:           2936/2936 passed
+- test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT: 2936/2936 passed.
 - Boost-clock-matched (1328 MHz) tile geomean (kv=2k..32k, F16 / Q8_0):
   * D=64  ncols=8  (gpt-oss decode): -3.8% F16 (-5.7% at 32k) / parity Q8 (-2.4% at 32k)
   * D=64  ncols=16:                  -0.5% F16 / -1.7% Q8 (-4.3% at 16k)
@@ -59,22 +65,21 @@ Verified on 1x Tesla P100-PCIE-16GB (CUDA 12.4.1, sm_60):
   * D=128 ncols=32:                  -1.2% F16 / -1.9% Q8
   * D=256 ncols=4:                   -1.6% F16 / -10.8% Q8 (-13.4% at 32k)
   * D=256 ncols=8:                   -4.0% F16 (-15.0% at 4k) / -3.1% Q8 (-16.0% at 4k)
-- test-backend-ops perf (0031 -> 0032):
-  * D=64  GQA=8 f16  kv=7680 nb=1:  48.62 ->  46.92 us (-3.5%)
-  * D=64  GQA=8 q4_0 kv=7680 nb=1: 211.15 -> 194.34 us (-8.0%, 1.09x)
-  * D=256 GQA=16 q8_0 kv=2048 nb=1: 43.70 ->  35.44 us (-18.9%, 1.23x)
-  * D=256 GQA=16 q8_0 kv=4096 nb=1: 64.67 ->  59.19 us (-8.5%, 1.09x)
-  * D=128 GQA=4  f16  kv=4096 nb=1: 43.99 ->  42.39 us (-3.6%)
+- End-to-end llama-bench gpt-oss-20b-MXFP4 (-ngl 99 -fa 1 -b 2048 -ub 2048 -r 3, 0031 -> 0032):
+  * f16/f16 tg128 @ d16384: 118.95 -> 119.62 t/s (+0.56%)
+  * f16/f16 tg128 @ d32768: 108.54 -> 109.65 t/s (+1.02%); pp2048 parity
+  * q4_0/q4_0 tg128 @ d0:     104.01 -> 107.03 t/s (+2.90%)
+  * q4_0/q4_0 tg128 @ d4096:   90.66 ->  94.03 t/s (+3.72%)
+  * q4_0/q4_0 tg128 @ d16384:  76.54 ->  81.37 t/s (+6.31%)
+  * q4_0/q4_0 tg128 @ d32768:  62.14 ->  66.90 t/s (+7.66%)
 - Q4_0 fattn-vec HFMA2 standalone decode (0031 -> 0032):
   * D=64  GQA=8 kv=16k/32k: 342.6 -> 301.8 us (-11.9%) / 597.3 -> 523.2 us (-12.4%)
   * D=128 GQA=4 kv=16k:     188.1 -> 157.7 us (-16.2%, 1.19x)
-  * D=128 GQA=8 kv=32k:     540.7 -> 476.4 us (-11.9%, 1.13x)
   * D=256 GQA=4 kv=16k:     278.1 -> 188.4 us (-32.3%, 1.48x)
-  * D=256 GQA=8 kv=32k:     913.9 -> 824.1 us (-9.8%, 1.11x)
 ---
- ggml/src/ggml-cuda/fattn-tile.cuh | 39 +++++++++++++++++++++++++
- ggml/src/ggml-cuda/fattn-vec.cuh  | 60 +++++++++++++++++++++++++--------------
- 2 files changed, 77 insertions(+), 22 deletions(-)
+ ggml/src/ggml-cuda/fattn-tile.cuh |  39 +++++++
+ ggml/src/ggml-cuda/fattn-vec.cuh  | 164 ++++++++++++++++++----------
+ 2 files changed, 145 insertions(+), 58 deletions(-)
 
 diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
 index 7480a40..1bb4c3e 100644
@@ -142,7 +147,7 @@ index 7480a40..1bb4c3e 100644
      return ggml_cuda_fattn_tile_get_config_nvidia_fp32(DKQ, DV, ncols);
  #endif // FAST_FP16_AVAILABLE
 diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
-index b1b107d..cf025f0 100644
+index b1b107d..de5c2c2 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
 +++ b/ggml/src/ggml-cuda/fattn-vec.cuh
 @@ -116,11 +116,11 @@ static __global__ void flash_attn_ext_vec(
@@ -173,7 +178,7 @@ index b1b107d..cf025f0 100644
  #ifdef V_DOT2_F32_F16_AVAILABLE
      half2  Q_reg[ncols_Q_reg][(D/2)/nthreads_KQ]; // Will be initialized completely.
  #else
-@@ -192,20 +192,24 @@ static __global__ void flash_attn_ext_vec(
+@@ -192,76 +192,112 @@ static __global__ void flash_attn_ext_vec(
      int    Q_i32[Q_in_smem ? 1 : ncols][Q_nchunk];
      float2  Q_ds[Q_in_smem ? 1 : ncols][Q_nchunk];
  
@@ -202,27 +207,135 @@ index b1b107d..cf025f0 100644
 +    if constexpr (gp100_q_fp16) {
 +        constexpr float q_bias = (type_K == GGML_TYPE_Q4_0) ? -8.0f : -128.0f;
          const int lane_kq = nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ;
++        if constexpr (gp100_q_in_smem) {
++            // Distribute ncols across warps (mirroring Q_q8_1) and use branchless IEEE-754
++            // exponent bit-shifts instead of frexpf/ldexpf to avoid prologue code bloat.
  #pragma unroll
-         for (int j = 0; j < ncols; ++j) {
-@@ -246,7 +250,7 @@ static __global__ void flash_attn_ext_vec(
+-        for (int j = 0; j < ncols; ++j) {
+-            const bool valid = (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z));
+-            const float * Q_f = (const float *) (Q + (j/ncols2)*nb01 + (j%ncols2)*nb02);
+-            float qv[Q_nchunk][4];
+-            float amax = 0.0f;
+-#pragma unroll
+-            for (int c = 0; c < Q_nchunk; ++c) {
+-                const int k_KQ = c*nthreads_KQ + lane_kq;
+-                if (valid) {
+-                    qv[c][0] = scale * Q_f[4*k_KQ + 0];
+-                    qv[c][1] = scale * Q_f[4*k_KQ + 1];
+-                    qv[c][2] = scale * Q_f[4*k_KQ + 2];
+-                    qv[c][3] = scale * Q_f[4*k_KQ + 3];
+-                } else {
+-                    qv[c][0] = qv[c][1] = qv[c][2] = qv[c][3] = 0.0f;
++            for (int j0 = 0; j0 < ncols; j0 += nwarps) {
++                const int j = j0 + threadIdx.y;
++                if (j0 + nwarps > ncols && j >= ncols) {
++                    break;
+                 }
+-                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(qv[c][0]), fabsf(qv[c][1])), fmaxf(fabsf(qv[c][2]), fabsf(qv[c][3]))));
+-            }
++                if (threadIdx.x < nthreads_KQ) {
++                    const bool valid = (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z));
++                    const float * Q_f = (const float *) (Q + (j/ncols2)*nb01 + (j%ncols2)*nb02);
++                    float qv[Q_nchunk][4];
++                    float amax = 0.0f;
+ #pragma unroll
+-            for (int off = nthreads_KQ / 2; off > 0; off >>= 1) {
+-                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, off, WARP_SIZE));
+-            }
+-            int e = 0;
+-            if (amax > 0.0f) {
+-                frexpf(amax, &e); // amax in [2^(e-1), 2^e)
+-            }
+-            const int   k_exp = 15 - e; // max |ldexpf(qv, k_exp)| in [2^14, 2^15); 4-elem subnormal dot <= 1.99
+-            const float qpost = amax > 0.0f ? ldexpf(1.0f, 24 - k_exp) : 0.0f;
+-            if constexpr (gp100_q_in_smem) {
+-                if (threadIdx.y == 0 && threadIdx.x < nthreads_KQ) {
++                    for (int c = 0; c < Q_nchunk; ++c) {
++                        const int k_KQ = c*nthreads_KQ + lane_kq;
++                        if (valid) {
++                            qv[c][0] = scale * Q_f[4*k_KQ + 0];
++                            qv[c][1] = scale * Q_f[4*k_KQ + 1];
++                            qv[c][2] = scale * Q_f[4*k_KQ + 2];
++                            qv[c][3] = scale * Q_f[4*k_KQ + 3];
++                        } else {
++                            qv[c][0] = qv[c][1] = qv[c][2] = qv[c][3] = 0.0f;
++                        }
++                        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(qv[c][0]), fabsf(qv[c][1])), fmaxf(fabsf(qv[c][2]), fabsf(qv[c][3]))));
++                    }
++                    const unsigned shfl_mask = nthreads_KQ == WARP_SIZE ? 0xFFFFFFFFu : ((1u << nthreads_KQ) - 1u);
++#pragma unroll
++                    for (int off = nthreads_KQ / 2; off > 0; off >>= 1) {
++                        amax = fmaxf(amax, __shfl_xor_sync(shfl_mask, amax, off, WARP_SIZE));
++                    }
++                    // amax in [2^(eb-127), 2^(eb-126)) => k_exp = 141 - eb, qscale = 2^k_exp, qpost = 2^(24 - k_exp).
++                    const uint32_t eb = (__float_as_uint(amax) >> 23) & 0xFFu;
++                    const bool     ok = (eb >= 14u && eb <= 244u);
++                    const float qscale = ok ? __uint_as_float((268u - eb) << 23) : 0.0f;
++                    const float qpost  = ok ? __uint_as_float((eb + 10u)  << 23) : 0.0f;
+                     if (lane_kq == 0) {
+                         Q_post_s[j] = qpost;
+                     }
+ #pragma unroll
+                     for (int c = 0; c < Q_nchunk; ++c) {
                          const int base = (j*nthreads_KQ + lane_kq)*Q_nchunk + c;
-                         Q_h2_s[2*base + 0] = __floats2half2_rn(ldexpf(qv[c][0], k_exp), ldexpf(qv[c][1], k_exp));
-                         Q_h2_s[2*base + 1] = __floats2half2_rn(ldexpf(qv[c][2], k_exp), ldexpf(qv[c][3], k_exp));
+-                        Q_h2_s[2*base + 0] = __floats2half2_rn(ldexpf(qv[c][0], k_exp), ldexpf(qv[c][1], k_exp));
+-                        Q_h2_s[2*base + 1] = __floats2half2_rn(ldexpf(qv[c][2], k_exp), ldexpf(qv[c][3], k_exp));
 -                        Q_off_s[base]      = -128.0f * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
++                        Q_h2_s[2*base + 0] = __floats2half2_rn(qv[c][0] * qscale, qv[c][1] * qscale);
++                        Q_h2_s[2*base + 1] = __floats2half2_rn(qv[c][2] * qscale, qv[c][3] * qscale);
 +                        Q_off_s[base]      = q_bias * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
                      }
                  }
-             } else {
-@@ -255,7 +259,7 @@ static __global__ void flash_attn_ext_vec(
+-            } else {
++            }
++            __syncthreads();
++        } else {
++#pragma unroll
++            for (int j = 0; j < ncols; ++j) {
++                const bool valid = (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z));
++                const float * Q_f = (const float *) (Q + (j/ncols2)*nb01 + (j%ncols2)*nb02);
++                float qv[Q_nchunk][4];
++                float amax = 0.0f;
++#pragma unroll
++                for (int c = 0; c < Q_nchunk; ++c) {
++                    const int k_KQ = c*nthreads_KQ + lane_kq;
++                    if (valid) {
++                        qv[c][0] = scale * Q_f[4*k_KQ + 0];
++                        qv[c][1] = scale * Q_f[4*k_KQ + 1];
++                        qv[c][2] = scale * Q_f[4*k_KQ + 2];
++                        qv[c][3] = scale * Q_f[4*k_KQ + 3];
++                    } else {
++                        qv[c][0] = qv[c][1] = qv[c][2] = qv[c][3] = 0.0f;
++                    }
++                    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(qv[c][0]), fabsf(qv[c][1])), fmaxf(fabsf(qv[c][2]), fabsf(qv[c][3]))));
++                }
++#pragma unroll
++                for (int off = nthreads_KQ / 2; off > 0; off >>= 1) {
++                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, off, WARP_SIZE));
++                }
++                const uint32_t eb = (__float_as_uint(amax) >> 23) & 0xFFu;
++                const bool     ok = (eb >= 14u && eb <= 244u);
++                const float qscale = ok ? __uint_as_float((268u - eb) << 23) : 0.0f;
++                const float qpost  = ok ? __uint_as_float((eb + 10u)  << 23) : 0.0f;
+                 Q_post[j] = qpost;
+ #pragma unroll
                  for (int c = 0; c < Q_nchunk; ++c) {
-                     Q_h2[j][c][0] = __floats2half2_rn(ldexpf(qv[c][0], k_exp), ldexpf(qv[c][1], k_exp));
-                     Q_h2[j][c][1] = __floats2half2_rn(ldexpf(qv[c][2], k_exp), ldexpf(qv[c][3], k_exp));
+-                    Q_h2[j][c][0] = __floats2half2_rn(ldexpf(qv[c][0], k_exp), ldexpf(qv[c][1], k_exp));
+-                    Q_h2[j][c][1] = __floats2half2_rn(ldexpf(qv[c][2], k_exp), ldexpf(qv[c][3], k_exp));
 -                    Q_off[j][c]   = -128.0f * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
++                    Q_h2[j][c][0] = __floats2half2_rn(qv[c][0] * qscale, qv[c][1] * qscale);
++                    Q_h2[j][c][1] = __floats2half2_rn(qv[c][2] * qscale, qv[c][3] * qscale);
 +                    Q_off[j][c]   = q_bias * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
                  }
              }
          }
-@@ -393,26 +397,38 @@ static __global__ void flash_attn_ext_vec(
+-        if constexpr (gp100_q_in_smem) {
+-            __syncthreads();
+-        }
+     } else if constexpr (Q_q8_1) {
+ #pragma unroll
+         for (int j0 = 0; j0 < ncols; j0 += nwarps) {
+@@ -393,26 +429,38 @@ static __global__ void flash_attn_ext_vec(
          for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
              const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
  

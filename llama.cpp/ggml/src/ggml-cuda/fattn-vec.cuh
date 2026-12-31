@@ -211,60 +211,92 @@ static __global__ void flash_attn_ext_vec(
     if constexpr (gp100_q_fp16) {
         constexpr float q_bias = (type_K == GGML_TYPE_Q4_0) ? -8.0f : -128.0f;
         const int lane_kq = nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ;
+        if constexpr (gp100_q_in_smem) {
+            // Distribute ncols across warps (mirroring Q_q8_1) and use branchless IEEE-754
+            // exponent bit-shifts instead of frexpf/ldexpf to avoid prologue code bloat.
 #pragma unroll
-        for (int j = 0; j < ncols; ++j) {
-            const bool valid = (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z));
-            const float * Q_f = (const float *) (Q + (j/ncols2)*nb01 + (j%ncols2)*nb02);
-            float qv[Q_nchunk][4];
-            float amax = 0.0f;
-#pragma unroll
-            for (int c = 0; c < Q_nchunk; ++c) {
-                const int k_KQ = c*nthreads_KQ + lane_kq;
-                if (valid) {
-                    qv[c][0] = scale * Q_f[4*k_KQ + 0];
-                    qv[c][1] = scale * Q_f[4*k_KQ + 1];
-                    qv[c][2] = scale * Q_f[4*k_KQ + 2];
-                    qv[c][3] = scale * Q_f[4*k_KQ + 3];
-                } else {
-                    qv[c][0] = qv[c][1] = qv[c][2] = qv[c][3] = 0.0f;
+            for (int j0 = 0; j0 < ncols; j0 += nwarps) {
+                const int j = j0 + threadIdx.y;
+                if (j0 + nwarps > ncols && j >= ncols) {
+                    break;
                 }
-                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(qv[c][0]), fabsf(qv[c][1])), fmaxf(fabsf(qv[c][2]), fabsf(qv[c][3]))));
-            }
+                if (threadIdx.x < nthreads_KQ) {
+                    const bool valid = (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z));
+                    const float * Q_f = (const float *) (Q + (j/ncols2)*nb01 + (j%ncols2)*nb02);
+                    float qv[Q_nchunk][4];
+                    float amax = 0.0f;
 #pragma unroll
-            for (int off = nthreads_KQ / 2; off > 0; off >>= 1) {
-                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, off, WARP_SIZE));
-            }
-            int e = 0;
-            if (amax > 0.0f) {
-                frexpf(amax, &e); // amax in [2^(e-1), 2^e)
-            }
-            const int   k_exp = 15 - e; // max |ldexpf(qv, k_exp)| in [2^14, 2^15); 4-elem subnormal dot <= 1.99
-            const float qpost = amax > 0.0f ? ldexpf(1.0f, 24 - k_exp) : 0.0f;
-            if constexpr (gp100_q_in_smem) {
-                if (threadIdx.y == 0 && threadIdx.x < nthreads_KQ) {
+                    for (int c = 0; c < Q_nchunk; ++c) {
+                        const int k_KQ = c*nthreads_KQ + lane_kq;
+                        if (valid) {
+                            qv[c][0] = scale * Q_f[4*k_KQ + 0];
+                            qv[c][1] = scale * Q_f[4*k_KQ + 1];
+                            qv[c][2] = scale * Q_f[4*k_KQ + 2];
+                            qv[c][3] = scale * Q_f[4*k_KQ + 3];
+                        } else {
+                            qv[c][0] = qv[c][1] = qv[c][2] = qv[c][3] = 0.0f;
+                        }
+                        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(qv[c][0]), fabsf(qv[c][1])), fmaxf(fabsf(qv[c][2]), fabsf(qv[c][3]))));
+                    }
+                    const unsigned shfl_mask = nthreads_KQ == WARP_SIZE ? 0xFFFFFFFFu : ((1u << nthreads_KQ) - 1u);
+#pragma unroll
+                    for (int off = nthreads_KQ / 2; off > 0; off >>= 1) {
+                        amax = fmaxf(amax, __shfl_xor_sync(shfl_mask, amax, off, WARP_SIZE));
+                    }
+                    // amax in [2^(eb-127), 2^(eb-126)) => k_exp = 141 - eb, qscale = 2^k_exp, qpost = 2^(24 - k_exp).
+                    const uint32_t eb = (__float_as_uint(amax) >> 23) & 0xFFu;
+                    const bool     ok = (eb >= 14u && eb <= 244u);
+                    const float qscale = ok ? __uint_as_float((268u - eb) << 23) : 0.0f;
+                    const float qpost  = ok ? __uint_as_float((eb + 10u)  << 23) : 0.0f;
                     if (lane_kq == 0) {
                         Q_post_s[j] = qpost;
                     }
 #pragma unroll
                     for (int c = 0; c < Q_nchunk; ++c) {
                         const int base = (j*nthreads_KQ + lane_kq)*Q_nchunk + c;
-                        Q_h2_s[2*base + 0] = __floats2half2_rn(ldexpf(qv[c][0], k_exp), ldexpf(qv[c][1], k_exp));
-                        Q_h2_s[2*base + 1] = __floats2half2_rn(ldexpf(qv[c][2], k_exp), ldexpf(qv[c][3], k_exp));
+                        Q_h2_s[2*base + 0] = __floats2half2_rn(qv[c][0] * qscale, qv[c][1] * qscale);
+                        Q_h2_s[2*base + 1] = __floats2half2_rn(qv[c][2] * qscale, qv[c][3] * qscale);
                         Q_off_s[base]      = q_bias * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
                     }
                 }
-            } else {
+            }
+            __syncthreads();
+        } else {
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                const bool valid = (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z));
+                const float * Q_f = (const float *) (Q + (j/ncols2)*nb01 + (j%ncols2)*nb02);
+                float qv[Q_nchunk][4];
+                float amax = 0.0f;
+#pragma unroll
+                for (int c = 0; c < Q_nchunk; ++c) {
+                    const int k_KQ = c*nthreads_KQ + lane_kq;
+                    if (valid) {
+                        qv[c][0] = scale * Q_f[4*k_KQ + 0];
+                        qv[c][1] = scale * Q_f[4*k_KQ + 1];
+                        qv[c][2] = scale * Q_f[4*k_KQ + 2];
+                        qv[c][3] = scale * Q_f[4*k_KQ + 3];
+                    } else {
+                        qv[c][0] = qv[c][1] = qv[c][2] = qv[c][3] = 0.0f;
+                    }
+                    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(qv[c][0]), fabsf(qv[c][1])), fmaxf(fabsf(qv[c][2]), fabsf(qv[c][3]))));
+                }
+#pragma unroll
+                for (int off = nthreads_KQ / 2; off > 0; off >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, off, WARP_SIZE));
+                }
+                const uint32_t eb = (__float_as_uint(amax) >> 23) & 0xFFu;
+                const bool     ok = (eb >= 14u && eb <= 244u);
+                const float qscale = ok ? __uint_as_float((268u - eb) << 23) : 0.0f;
+                const float qpost  = ok ? __uint_as_float((eb + 10u)  << 23) : 0.0f;
                 Q_post[j] = qpost;
 #pragma unroll
                 for (int c = 0; c < Q_nchunk; ++c) {
-                    Q_h2[j][c][0] = __floats2half2_rn(ldexpf(qv[c][0], k_exp), ldexpf(qv[c][1], k_exp));
-                    Q_h2[j][c][1] = __floats2half2_rn(ldexpf(qv[c][2], k_exp), ldexpf(qv[c][3], k_exp));
+                    Q_h2[j][c][0] = __floats2half2_rn(qv[c][0] * qscale, qv[c][1] * qscale);
+                    Q_h2[j][c][1] = __floats2half2_rn(qv[c][2] * qscale, qv[c][3] * qscale);
                     Q_off[j][c]   = q_bias * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
                 }
             }
-        }
-        if constexpr (gp100_q_in_smem) {
-            __syncthreads();
         }
     } else if constexpr (Q_q8_1) {
 #pragma unroll
