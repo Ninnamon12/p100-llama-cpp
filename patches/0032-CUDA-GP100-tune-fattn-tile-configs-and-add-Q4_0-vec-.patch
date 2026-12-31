@@ -1,0 +1,274 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ninnamon12 <ninnemanb@icloud.com>
+Date: Thu, 31 Dec 2026 08:05:00 -0600
+Subject: [PATCH] CUDA: GP100 tune fattn-tile configs (D=64/128/256) and add
+ Q4_0 fattn-vec HFMA2 path
+
+Sweep and tune GP100 (sm_60) FlashAttention tile parameters for D = 64,
+128, 256 in fattn-tile.cuh, and extend patch 0026's sm_60 HFMA2 K-cache
+path in fattn-vec.cuh to Q4_0:
+
+1. GP100-guarded fattn-tile config table (fattn-tile.cuh):
+   - Add ggml_cuda_fattn_tile_get_config_nvidia_gp100(DKQ, DV, ncols)
+     and dispatch to it only on GP100: host checks
+     GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc)
+     == GGML_CUDA_CC_PASCAL; device checks
+     __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL && !defined(GGML_USE_MUSA).
+     Volta+ (sm_70+) and sm_61 keep stock nvidia_fp16 / nvidia_fp32
+     configs untouched.
+   - Swept 453 (nthreads, occupancy, nbatch_fa, nbatch_K) configs across
+     D = 64, 128, 256 and ncols = 2, 4, 8, 16, 32 on Tesla P100-PCIE-16GB
+     (CUDA 12.4.1, 1328 MHz boost-clock matched) for both F16 and
+     direct-tile Q8_0 KV, keeping only zero-spill (STACK=0), <= 29,184 B
+     static smem (well under 48 KB), zero-regression wins:
+     * ( 64,  64,  8): (256, 3, 128,  64) [20,480 B, REG 72/80, 3 blk/SM]
+     * ( 64,  64, 16): (256, 3,  64,  64) [12,800 B, REG 70/77, 3 blk/SM]
+     * (128, 128,  2): ( 64, 2,  32, 128) [ 9,088 B, REG 94/167, 7/6 blk]
+     * (128, 128,  4): (128, 3,  64, 128) [18,432 B, REG 109/157, 3 blk]
+     * (128, 128,  8): (128, 5,  32, 128) [11,008 B, REG 88/96, 5 blk/SM]
+     * (128, 128, 16): (256, 2,  64, 128) [23,040 B, REG 119/128, 2 blk]
+     * (128, 128, 32): (256, 2,  64, 128) [29,184 B, REG 127/128, 2 blk]
+     * (256, 256,  4): (128, 3,  32, 256) [18,944 B, REG 143/162, 3 blk]
+     * (256, 256,  8): (256, 3,  32,  64) [ 8,960 B, REG 80/80, 3 blk/SM]
+
+2. Q4_0 HFMA2 K-cache fallback (fattn-vec.cuh):
+   - Generalize 0026's sm_60-only gp100_q8_fp16 path to gp100_q_fp16
+     covering both GGML_TYPE_Q8_0 (bias -128.0f) and GGML_TYPE_Q4_0
+     (bias -8.0f, unsigned nibble unpack via ((uint32_t)v >> shift) &
+     0x0F0F0F0Fu into subnormal half2 HFMA2), replacing emulated dp4a
+     for all non-GQA-6 Q4_0 KV decode shapes.
+   - Silence unused-variable warnings for Q_h2/Q_off/Q_post on non-sm_60
+     targets.
+
+Verified on 1x Tesla P100-PCIE-16GB (CUDA 12.4.1, sm_60):
+- cuobjdump -res-usage: audited 386 flash_attn_tile + 116
+  flash_attn_ext_vec kernels; max static SHARED = 32,256 B (<= 48 KB),
+  STACK = 0 across all 9 tuned tile shapes (F16, Q8_0, and softcap).
+- Cross-arch compile check: fattn-tile and fattn-vec compile cleanly
+  for sm_61 and sm_70.
+- test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT:
+  * default (GGML_CUDA_FA_GEMM=1): 2936/2936 passed
+  * GGML_CUDA_FA_GEMM=0:           2936/2936 passed
+- Boost-clock-matched (1328 MHz) tile geomean (kv=2k..32k, F16 / Q8_0):
+  * D=64  ncols=8  (gpt-oss decode): -3.8% F16 (-5.7% at 32k) / parity Q8 (-2.4% at 32k)
+  * D=64  ncols=16:                  -0.5% F16 / -1.7% Q8 (-4.3% at 16k)
+  * D=128 ncols=2:                   -0.9% F16 / -21.0% Q8 (-25.8% at 32k)
+  * D=128 ncols=4:                   -1.3% F16 / -7.5% Q8 (-12.6% at 32k)
+  * D=128 ncols=8:                   -11.5% F16 (-16.6% at 32k) / -1.3% Q8
+  * D=128 ncols=16:                  -2.3% F16 / parity Q8
+  * D=128 ncols=32:                  -1.2% F16 / -1.9% Q8
+  * D=256 ncols=4:                   -1.6% F16 / -10.8% Q8 (-13.4% at 32k)
+  * D=256 ncols=8:                   -4.0% F16 (-15.0% at 4k) / -3.1% Q8 (-16.0% at 4k)
+- test-backend-ops perf (0031 -> 0032):
+  * D=64  GQA=8 f16  kv=7680 nb=1:  48.62 ->  46.92 us (-3.5%)
+  * D=64  GQA=8 q4_0 kv=7680 nb=1: 211.15 -> 194.34 us (-8.0%, 1.09x)
+  * D=256 GQA=16 q8_0 kv=2048 nb=1: 43.70 ->  35.44 us (-18.9%, 1.23x)
+  * D=256 GQA=16 q8_0 kv=4096 nb=1: 64.67 ->  59.19 us (-8.5%, 1.09x)
+  * D=128 GQA=4  f16  kv=4096 nb=1: 43.99 ->  42.39 us (-3.6%)
+- Q4_0 fattn-vec HFMA2 standalone decode (0031 -> 0032):
+  * D=64  GQA=8 kv=16k/32k: 342.6 -> 301.8 us (-11.9%) / 597.3 -> 523.2 us (-12.4%)
+  * D=128 GQA=4 kv=16k:     188.1 -> 157.7 us (-16.2%, 1.19x)
+  * D=128 GQA=8 kv=32k:     540.7 -> 476.4 us (-11.9%, 1.13x)
+  * D=256 GQA=4 kv=16k:     278.1 -> 188.4 us (-32.3%, 1.48x)
+  * D=256 GQA=8 kv=32k:     913.9 -> 824.1 us (-9.8%, 1.11x)
+---
+ ggml/src/ggml-cuda/fattn-tile.cuh | 39 +++++++++++++++++++++++++
+ ggml/src/ggml-cuda/fattn-vec.cuh  | 60 +++++++++++++++++++++++++--------------
+ 2 files changed, 77 insertions(+), 22 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 7480a40..1bb4c3e 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -100,6 +100,38 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_nv
+     return 0;
+ }
+ 
++// P100 (sm_60 / GP100) tuned FlashAttention tile parameters for D = 64, 128, 256.
++// Swept across (nthreads, occupancy, nbatch_fa, nbatch_K) on Tesla P100-PCIE-16GB
++// (CUDA 12.4.1, 56 SMs, 64 KB smem/SM, 48 KB max static smem/block, boost-clock matched
++// at 1328 MHz) for both F16 and direct-tile Q8_0 KV, keeping only zero-spill (STACK=0),
++// zero-regression wins (all entries <= 29,184 B static smem). All other shapes delegate
++// to stock nvidia_fp16.
++static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_nvidia_gp100(const int DKQ, const int DV, const int ncols) {
++    // D=64: ncols=8 halves K/V outer-loop barriers (nbatch_fa=128) and raises Q8_0 occupancy
++    // 2 -> 3 blk/SM (-3.8% F16 geomean, -5.7% at 32k; Q8_0 parity, -2.4% at 32k; 20,480 B smem);
++    // ncols=16 raises Q8_0 occupancy 2 -> 3 blk/SM (-0.5% F16 / -1.7% Q8_0; 12,800 B smem).
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 64,  64,  8, 256, 3, 128,  64)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 64,  64, 16, 256, 3,  64,  64)
++
++    // D=128: nbatch_K=128 eliminates the 2-iteration K/V chunk loop and its extra barriers
++    // across all ncols; ncols=2/8 drop nbatch_fa to 32 for higher occupancy and zero spill
++    // (ncols=2: -21.0% Q8_0 / -0.9% F16; ncols=4: -7.5% Q8_0 / -1.3% F16;
++    //  ncols=8: -11.5% F16 / -1.3% Q8_0, 5 blk/SM; ncols=16: -2.3% F16; ncols=32: -1.2% F16 / -1.9% Q8_0).
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(128, 128,  2,  64, 2,  32, 128)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(128, 128,  4, 128, 3,  64, 128)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(128, 128,  8, 128, 5,  32, 128)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(128, 128, 16, 256, 2,  64, 128)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(128, 128, 32, 256, 2,  64, 128)
++
++    // D=256: ncols=4/8 drop nbatch_fa to 32 to reach 3 blk/SM without register spilling
++    // (ncols=4 with full nbatch_K=256: -1.6% F16 / -10.8% Q8_0, 18,944 B smem;
++    //  ncols=8: -4.0% F16 / -3.1% Q8_0, 8,960 B smem).
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  4, 128, 3,  32, 256)
++    GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  8, 256, 3,  32,  64)
++
++    return ggml_cuda_fattn_tile_get_config_nvidia_fp16(DKQ, DV, ncols);
++}
++
+ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_nvidia_fp32(const int DKQ, const int DV, const int ncols) {
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  2,  64, 2,  32,  40)
+     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  4, 128, 2,  32,  40)
+@@ -340,6 +372,9 @@ static __host__ uint32_t ggml_cuda_fattn_tile_get_config(const int DKQ, const in
+         return ggml_cuda_fattn_tile_get_config_amd(DKQ, DV, ncols);
+     }
+     if (fast_fp16_available(cc)) {
++        if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_PASCAL) {
++            return ggml_cuda_fattn_tile_get_config_nvidia_gp100(DKQ, DV, ncols);
++        }
+         return ggml_cuda_fattn_tile_get_config_nvidia_fp16(DKQ, DV, ncols);
+     }
+     return ggml_cuda_fattn_tile_get_config_nvidia_fp32(DKQ, DV, ncols);
+@@ -354,7 +389,11 @@ static constexpr __device__ uint32_t ggml_cuda_fattn_tile_get_config(const int D
+ #endif // RDNA
+ #else
+ #ifdef FAST_FP16_AVAILABLE
++#if defined(__CUDA_ARCH__) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
++    return ggml_cuda_fattn_tile_get_config_nvidia_gp100(DKQ, DV, ncols);
++#else
+     return ggml_cuda_fattn_tile_get_config_nvidia_fp16(DKQ, DV, ncols);
++#endif // defined(__CUDA_ARCH__) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+ #else
+     return ggml_cuda_fattn_tile_get_config_nvidia_fp32(DKQ, DV, ncols);
+ #endif // FAST_FP16_AVAILABLE
+diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index b1b107d..cf025f0 100644
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -116,11 +116,11 @@ static __global__ void flash_attn_ext_vec(
+ 
+     constexpr vec_dot_KQ_t vec_dot_KQ = get_vec_dot_KQ<type_K, D, nthreads_KQ>();
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+-    constexpr bool gp100_q8_fp16 = (type_K == GGML_TYPE_Q8_0);
++    constexpr bool gp100_q_fp16 = (type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0);
+ #else
+-    constexpr bool gp100_q8_fp16 = false;
++    constexpr bool gp100_q_fp16 = false;
+ #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+-    constexpr bool Q_q8_1 = !gp100_q8_fp16 && type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16;
++    constexpr bool Q_q8_1 = !gp100_q_fp16 && type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16;
+ #ifdef V_DOT2_F32_F16_AVAILABLE
+     constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, half,  V_rows_per_thread>();
+ #else
+@@ -168,10 +168,10 @@ static __global__ void flash_attn_ext_vec(
+         KQ_sum[j] = 0.0f;
+     }
+ 
+-    // Convert Q to float2 (f16 K), fp16 HFMA2 (GP100 q8_0 K), or q8_1 (quantized K) and store in registers:
++    // Convert Q to float2 (f16 K), fp16 HFMA2 (GP100 q8_0/q4_0 K), or q8_1 (quantized K) and store in registers:
+     // Only the f16/bf16-K path fills Q_reg; when K is quantized the q8_1 or GP100 fp16 staging below is used
+     // instead, so do not reserve ncols rows of registers that nothing ever writes.
+-    constexpr int ncols_Q_reg = (Q_q8_1 || gp100_q8_fp16) ? 1 : ncols;
++    constexpr int ncols_Q_reg = (Q_q8_1 || gp100_q_fp16) ? 1 : ncols;
+ #ifdef V_DOT2_F32_F16_AVAILABLE
+     half2  Q_reg[ncols_Q_reg][(D/2)/nthreads_KQ]; // Will be initialized completely.
+ #else
+@@ -192,20 +192,24 @@ static __global__ void flash_attn_ext_vec(
+     int    Q_i32[Q_in_smem ? 1 : ncols][Q_nchunk];
+     float2  Q_ds[Q_in_smem ? 1 : ncols][Q_nchunk];
+ 
+-    // GP100 (sm_60) fp16 HFMA2 path for Q8_0 K-cache: keeps Q in power-of-2 scaled half2 + fp32 offset
++    // GP100 (sm_60) fp16 HFMA2 path for Q8_0/Q4_0 K-cache: keeps Q in power-of-2 scaled half2 + fp32 offset
+     // instead of quantizing Q to q8_1 and running emulated dp4a. Keep in shared memory when ncols2 > 1
+     // (mirroring Q_in_smem) so folded GQA kernels do not spill registers under the 128-reg occupancy cap.
+-    constexpr bool gp100_q_in_smem = gp100_q8_fp16 && (ncols2 > 1);
++    constexpr bool gp100_q_in_smem = gp100_q_fp16 && (ncols2 > 1);
+     __shared__ half2 Q_h2_s  [gp100_q_in_smem ? ncols*nthreads_KQ*Q_nchunk*2 : 1];
+     __shared__ float Q_off_s [gp100_q_in_smem ? ncols*nthreads_KQ*Q_nchunk   : 1];
+     __shared__ float Q_post_s[gp100_q_in_smem ? ncols                        : 1];
+ 
+-    half2 Q_h2  [(gp100_q8_fp16 && !gp100_q_in_smem) ? ncols : 1][Q_nchunk][2];
+-    float Q_off [(gp100_q8_fp16 && !gp100_q_in_smem) ? ncols : 1][Q_nchunk];
+-    float Q_post[(gp100_q8_fp16 && !gp100_q_in_smem) ? ncols : 1];
++    half2 Q_h2  [(gp100_q_fp16 && !gp100_q_in_smem) ? ncols : 1][Q_nchunk][2];
++    float Q_off [(gp100_q_fp16 && !gp100_q_in_smem) ? ncols : 1][Q_nchunk];
++    float Q_post[(gp100_q_fp16 && !gp100_q_in_smem) ? ncols : 1];
++    if constexpr (!gp100_q_fp16) {
++        GGML_UNUSED_VARS(Q_h2_s, Q_off_s, Q_post_s, Q_h2, Q_off, Q_post);
++    }
+ 
+     ggml_cuda_pdl_sync();
+-    if constexpr (gp100_q8_fp16) {
++    if constexpr (gp100_q_fp16) {
++        constexpr float q_bias = (type_K == GGML_TYPE_Q4_0) ? -8.0f : -128.0f;
+         const int lane_kq = nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ;
+ #pragma unroll
+         for (int j = 0; j < ncols; ++j) {
+@@ -246,7 +250,7 @@ static __global__ void flash_attn_ext_vec(
+                         const int base = (j*nthreads_KQ + lane_kq)*Q_nchunk + c;
+                         Q_h2_s[2*base + 0] = __floats2half2_rn(ldexpf(qv[c][0], k_exp), ldexpf(qv[c][1], k_exp));
+                         Q_h2_s[2*base + 1] = __floats2half2_rn(ldexpf(qv[c][2], k_exp), ldexpf(qv[c][3], k_exp));
+-                        Q_off_s[base]      = -128.0f * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
++                        Q_off_s[base]      = q_bias * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
+                     }
+                 }
+             } else {
+@@ -255,7 +259,7 @@ static __global__ void flash_attn_ext_vec(
+                 for (int c = 0; c < Q_nchunk; ++c) {
+                     Q_h2[j][c][0] = __floats2half2_rn(ldexpf(qv[c][0], k_exp), ldexpf(qv[c][1], k_exp));
+                     Q_h2[j][c][1] = __floats2half2_rn(ldexpf(qv[c][2], k_exp), ldexpf(qv[c][3], k_exp));
+-                    Q_off[j][c]   = -128.0f * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
++                    Q_off[j][c]   = q_bias * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
+                 }
+             }
+         }
+@@ -393,26 +397,38 @@ static __global__ void flash_attn_ext_vec(
+         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
+             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
+ 
+-            if constexpr (gp100_q8_fp16) {
++            if constexpr (gp100_q_fp16) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+-                // Load and unpack Q8_0 K weights ONCE into subnormal half2, shared across all ncols Q heads.
+-                const block_q8_0 * K_q8_0 = (const block_q8_0 *) (K + i_KQ*nb11);
++                // Load and unpack Q8_0/Q4_0 K weights ONCE into subnormal half2, shared across all ncols Q heads.
+                 const int lane_kq = nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ;
+                 half2 k01[Q_nchunk], k23[Q_nchunk];
+                 float kd[Q_nchunk];
+ #pragma unroll
+                 for (int c = 0; c < Q_nchunk; ++c) {
+                     const int k_KQ = c*nthreads_KQ + lane_kq;
+-                    const int ib   = k_KQ / QI8_0;
+-                    const int iqs  = k_KQ % QI8_0;
+-                    int v;
+-                    ggml_cuda_memcpy_1<sizeof(v), 2>(&v, K_q8_0[ib].qs + 4*iqs);
+-                    const uint32_t u  = (uint32_t) v ^ 0x80808080u;
++                    uint32_t u;
++                    if constexpr (type_K == GGML_TYPE_Q4_0) {
++                        const block_q4_0 * K_q4_0 = (const block_q4_0 *) (K + i_KQ*nb11);
++                        const int ib    = k_KQ / QI8_1;
++                        const int iqs4  = k_KQ % QI4_0;
++                        const int shift = k_KQ & (QI8_1/2);
++                        int v;
++                        ggml_cuda_memcpy_1<sizeof(v), 2>(&v, K_q4_0[ib].qs + sizeof(int)*iqs4);
++                        u     = ((uint32_t) v >> shift) & 0x0F0F0F0Fu;
++                        kd[c] = __half2float(K_q4_0[ib].d);
++                    } else {
++                        const block_q8_0 * K_q8_0 = (const block_q8_0 *) (K + i_KQ*nb11);
++                        const int ib  = k_KQ / QI8_0;
++                        const int iqs = k_KQ % QI8_0;
++                        int v;
++                        ggml_cuda_memcpy_1<sizeof(v), 2>(&v, K_q8_0[ib].qs + 4*iqs);
++                        u     = (uint32_t) v ^ 0x80808080u;
++                        kd[c] = __half2float(K_q8_0[ib].d);
++                    }
+                     const uint32_t p0 = __byte_perm(u, 0, 0x4140);
+                     const uint32_t p1 = __byte_perm(u, 0, 0x4342);
+                     k01[c] = *(const half2 *) &p0;
+                     k23[c] = *(const half2 *) &p1;
+-                    kd[c]  = __half2float(K_q8_0[ib].d);
+                 }
+ 
+ #pragma unroll
+-- 
+2.43.0

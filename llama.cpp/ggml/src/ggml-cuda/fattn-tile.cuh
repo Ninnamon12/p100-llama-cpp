@@ -100,6 +100,38 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_nv
     return 0;
 }
 
+// P100 (sm_60 / GP100) tuned FlashAttention tile parameters for D = 64, 128, 256.
+// Swept across (nthreads, occupancy, nbatch_fa, nbatch_K) on Tesla P100-PCIE-16GB
+// (CUDA 12.4.1, 56 SMs, 64 KB smem/SM, 48 KB max static smem/block, boost-clock matched
+// at 1328 MHz) for both F16 and direct-tile Q8_0 KV, keeping only zero-spill (STACK=0),
+// zero-regression wins (all entries <= 29,184 B static smem). All other shapes delegate
+// to stock nvidia_fp16.
+static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_nvidia_gp100(const int DKQ, const int DV, const int ncols) {
+    // D=64: ncols=8 halves K/V outer-loop barriers (nbatch_fa=128) and raises Q8_0 occupancy
+    // 2 -> 3 blk/SM (-3.8% F16 geomean, -5.7% at 32k; Q8_0 parity, -2.4% at 32k; 20,480 B smem);
+    // ncols=16 raises Q8_0 occupancy 2 -> 3 blk/SM (-0.5% F16 / -1.7% Q8_0; 12,800 B smem).
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 64,  64,  8, 256, 3, 128,  64)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE( 64,  64, 16, 256, 3,  64,  64)
+
+    // D=128: nbatch_K=128 eliminates the 2-iteration K/V chunk loop and its extra barriers
+    // across all ncols; ncols=2/8 drop nbatch_fa to 32 for higher occupancy and zero spill
+    // (ncols=2: -21.0% Q8_0 / -0.9% F16; ncols=4: -7.5% Q8_0 / -1.3% F16;
+    //  ncols=8: -11.5% F16 / -1.3% Q8_0, 5 blk/SM; ncols=16: -2.3% F16; ncols=32: -1.2% F16 / -1.9% Q8_0).
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(128, 128,  2,  64, 2,  32, 128)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(128, 128,  4, 128, 3,  64, 128)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(128, 128,  8, 128, 5,  32, 128)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(128, 128, 16, 256, 2,  64, 128)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(128, 128, 32, 256, 2,  64, 128)
+
+    // D=256: ncols=4/8 drop nbatch_fa to 32 to reach 3 blk/SM without register spilling
+    // (ncols=4 with full nbatch_K=256: -1.6% F16 / -10.8% Q8_0, 18,944 B smem;
+    //  ncols=8: -4.0% F16 / -3.1% Q8_0, 8,960 B smem).
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  4, 128, 3,  32, 256)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  8, 256, 3,  32,  64)
+
+    return ggml_cuda_fattn_tile_get_config_nvidia_fp16(DKQ, DV, ncols);
+}
+
 static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_nvidia_fp32(const int DKQ, const int DV, const int ncols) {
     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  2,  64, 2,  32,  40)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE( 40,  40,  4, 128, 2,  32,  40)
@@ -340,6 +372,9 @@ static __host__ uint32_t ggml_cuda_fattn_tile_get_config(const int DKQ, const in
         return ggml_cuda_fattn_tile_get_config_amd(DKQ, DV, ncols);
     }
     if (fast_fp16_available(cc)) {
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_PASCAL) {
+            return ggml_cuda_fattn_tile_get_config_nvidia_gp100(DKQ, DV, ncols);
+        }
         return ggml_cuda_fattn_tile_get_config_nvidia_fp16(DKQ, DV, ncols);
     }
     return ggml_cuda_fattn_tile_get_config_nvidia_fp32(DKQ, DV, ncols);
@@ -354,7 +389,11 @@ static constexpr __device__ uint32_t ggml_cuda_fattn_tile_get_config(const int D
 #endif // RDNA
 #else
 #ifdef FAST_FP16_AVAILABLE
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    return ggml_cuda_fattn_tile_get_config_nvidia_gp100(DKQ, DV, ncols);
+#else
     return ggml_cuda_fattn_tile_get_config_nvidia_fp16(DKQ, DV, ncols);
+#endif // defined(__CUDA_ARCH__) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
 #else
     return ggml_cuda_fattn_tile_get_config_nvidia_fp32(DKQ, DV, ncols);
 #endif // FAST_FP16_AVAILABLE

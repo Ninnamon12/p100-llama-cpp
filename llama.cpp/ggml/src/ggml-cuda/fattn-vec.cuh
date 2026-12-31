@@ -116,11 +116,11 @@ static __global__ void flash_attn_ext_vec(
 
     constexpr vec_dot_KQ_t vec_dot_KQ = get_vec_dot_KQ<type_K, D, nthreads_KQ>();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
-    constexpr bool gp100_q8_fp16 = (type_K == GGML_TYPE_Q8_0);
+    constexpr bool gp100_q_fp16 = (type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0);
 #else
-    constexpr bool gp100_q8_fp16 = false;
+    constexpr bool gp100_q_fp16 = false;
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
-    constexpr bool Q_q8_1 = !gp100_q8_fp16 && type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16;
+    constexpr bool Q_q8_1 = !gp100_q_fp16 && type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16;
 #ifdef V_DOT2_F32_F16_AVAILABLE
     constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, half,  V_rows_per_thread>();
 #else
@@ -168,10 +168,10 @@ static __global__ void flash_attn_ext_vec(
         KQ_sum[j] = 0.0f;
     }
 
-    // Convert Q to float2 (f16 K), fp16 HFMA2 (GP100 q8_0 K), or q8_1 (quantized K) and store in registers:
+    // Convert Q to float2 (f16 K), fp16 HFMA2 (GP100 q8_0/q4_0 K), or q8_1 (quantized K) and store in registers:
     // Only the f16/bf16-K path fills Q_reg; when K is quantized the q8_1 or GP100 fp16 staging below is used
     // instead, so do not reserve ncols rows of registers that nothing ever writes.
-    constexpr int ncols_Q_reg = (Q_q8_1 || gp100_q8_fp16) ? 1 : ncols;
+    constexpr int ncols_Q_reg = (Q_q8_1 || gp100_q_fp16) ? 1 : ncols;
 #ifdef V_DOT2_F32_F16_AVAILABLE
     half2  Q_reg[ncols_Q_reg][(D/2)/nthreads_KQ]; // Will be initialized completely.
 #else
@@ -192,20 +192,24 @@ static __global__ void flash_attn_ext_vec(
     int    Q_i32[Q_in_smem ? 1 : ncols][Q_nchunk];
     float2  Q_ds[Q_in_smem ? 1 : ncols][Q_nchunk];
 
-    // GP100 (sm_60) fp16 HFMA2 path for Q8_0 K-cache: keeps Q in power-of-2 scaled half2 + fp32 offset
+    // GP100 (sm_60) fp16 HFMA2 path for Q8_0/Q4_0 K-cache: keeps Q in power-of-2 scaled half2 + fp32 offset
     // instead of quantizing Q to q8_1 and running emulated dp4a. Keep in shared memory when ncols2 > 1
     // (mirroring Q_in_smem) so folded GQA kernels do not spill registers under the 128-reg occupancy cap.
-    constexpr bool gp100_q_in_smem = gp100_q8_fp16 && (ncols2 > 1);
+    constexpr bool gp100_q_in_smem = gp100_q_fp16 && (ncols2 > 1);
     __shared__ half2 Q_h2_s  [gp100_q_in_smem ? ncols*nthreads_KQ*Q_nchunk*2 : 1];
     __shared__ float Q_off_s [gp100_q_in_smem ? ncols*nthreads_KQ*Q_nchunk   : 1];
     __shared__ float Q_post_s[gp100_q_in_smem ? ncols                        : 1];
 
-    half2 Q_h2  [(gp100_q8_fp16 && !gp100_q_in_smem) ? ncols : 1][Q_nchunk][2];
-    float Q_off [(gp100_q8_fp16 && !gp100_q_in_smem) ? ncols : 1][Q_nchunk];
-    float Q_post[(gp100_q8_fp16 && !gp100_q_in_smem) ? ncols : 1];
+    half2 Q_h2  [(gp100_q_fp16 && !gp100_q_in_smem) ? ncols : 1][Q_nchunk][2];
+    float Q_off [(gp100_q_fp16 && !gp100_q_in_smem) ? ncols : 1][Q_nchunk];
+    float Q_post[(gp100_q_fp16 && !gp100_q_in_smem) ? ncols : 1];
+    if constexpr (!gp100_q_fp16) {
+        GGML_UNUSED_VARS(Q_h2_s, Q_off_s, Q_post_s, Q_h2, Q_off, Q_post);
+    }
 
     ggml_cuda_pdl_sync();
-    if constexpr (gp100_q8_fp16) {
+    if constexpr (gp100_q_fp16) {
+        constexpr float q_bias = (type_K == GGML_TYPE_Q4_0) ? -8.0f : -128.0f;
         const int lane_kq = nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ;
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
@@ -246,7 +250,7 @@ static __global__ void flash_attn_ext_vec(
                         const int base = (j*nthreads_KQ + lane_kq)*Q_nchunk + c;
                         Q_h2_s[2*base + 0] = __floats2half2_rn(ldexpf(qv[c][0], k_exp), ldexpf(qv[c][1], k_exp));
                         Q_h2_s[2*base + 1] = __floats2half2_rn(ldexpf(qv[c][2], k_exp), ldexpf(qv[c][3], k_exp));
-                        Q_off_s[base]      = -128.0f * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
+                        Q_off_s[base]      = q_bias * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
                     }
                 }
             } else {
@@ -255,7 +259,7 @@ static __global__ void flash_attn_ext_vec(
                 for (int c = 0; c < Q_nchunk; ++c) {
                     Q_h2[j][c][0] = __floats2half2_rn(ldexpf(qv[c][0], k_exp), ldexpf(qv[c][1], k_exp));
                     Q_h2[j][c][1] = __floats2half2_rn(ldexpf(qv[c][2], k_exp), ldexpf(qv[c][3], k_exp));
-                    Q_off[j][c]   = -128.0f * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
+                    Q_off[j][c]   = q_bias * ((qv[c][0] + qv[c][1]) + (qv[c][2] + qv[c][3]));
                 }
             }
         }
@@ -393,26 +397,38 @@ static __global__ void flash_attn_ext_vec(
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
 
-            if constexpr (gp100_q8_fp16) {
+            if constexpr (gp100_q_fp16) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
-                // Load and unpack Q8_0 K weights ONCE into subnormal half2, shared across all ncols Q heads.
-                const block_q8_0 * K_q8_0 = (const block_q8_0 *) (K + i_KQ*nb11);
+                // Load and unpack Q8_0/Q4_0 K weights ONCE into subnormal half2, shared across all ncols Q heads.
                 const int lane_kq = nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ;
                 half2 k01[Q_nchunk], k23[Q_nchunk];
                 float kd[Q_nchunk];
 #pragma unroll
                 for (int c = 0; c < Q_nchunk; ++c) {
                     const int k_KQ = c*nthreads_KQ + lane_kq;
-                    const int ib   = k_KQ / QI8_0;
-                    const int iqs  = k_KQ % QI8_0;
-                    int v;
-                    ggml_cuda_memcpy_1<sizeof(v), 2>(&v, K_q8_0[ib].qs + 4*iqs);
-                    const uint32_t u  = (uint32_t) v ^ 0x80808080u;
+                    uint32_t u;
+                    if constexpr (type_K == GGML_TYPE_Q4_0) {
+                        const block_q4_0 * K_q4_0 = (const block_q4_0 *) (K + i_KQ*nb11);
+                        const int ib    = k_KQ / QI8_1;
+                        const int iqs4  = k_KQ % QI4_0;
+                        const int shift = k_KQ & (QI8_1/2);
+                        int v;
+                        ggml_cuda_memcpy_1<sizeof(v), 2>(&v, K_q4_0[ib].qs + sizeof(int)*iqs4);
+                        u     = ((uint32_t) v >> shift) & 0x0F0F0F0Fu;
+                        kd[c] = __half2float(K_q4_0[ib].d);
+                    } else {
+                        const block_q8_0 * K_q8_0 = (const block_q8_0 *) (K + i_KQ*nb11);
+                        const int ib  = k_KQ / QI8_0;
+                        const int iqs = k_KQ % QI8_0;
+                        int v;
+                        ggml_cuda_memcpy_1<sizeof(v), 2>(&v, K_q8_0[ib].qs + 4*iqs);
+                        u     = (uint32_t) v ^ 0x80808080u;
+                        kd[c] = __half2float(K_q8_0[ib].d);
+                    }
                     const uint32_t p0 = __byte_perm(u, 0, 0x4140);
                     const uint32_t p1 = __byte_perm(u, 0, 0x4342);
                     k01[c] = *(const half2 *) &p0;
                     k23[c] = *(const half2 *) &p1;
-                    kd[c]  = __half2float(K_q8_0[ib].d);
                 }
 
 #pragma unroll
