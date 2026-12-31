@@ -5,7 +5,7 @@ Against llama.cpp **`b10660`** (commit `6c84c7d`).
     git checkout b10660
     git am *.patch
 
-The result is already in [`../llama.cpp/`](../llama.cpp) — all 30 patches applied,
+The result is already in [`../llama.cpp/`](../llama.cpp) — all 31 patches applied,
 verified by `../tools/verify-source.sh`.
 
 | patch | scope | effect |
@@ -40,8 +40,9 @@ verified by `../tools/verify-source.sh`.
 | `0028` `BN=128` packed-B + `E2M1->FP16` MXFP4 MMQ prefill *(fork)* | `__CUDA_ARCH__ == 600` | ports `E2M1->FP16` unpack, fixes `apply_glu` I-cache bloat (`58.6 -> ~30 KB`, `cmem[2] 808 -> 4 B`), adds fused `gather_pack128` + `BN=128` (`3 blk/SM`, `14.47 TFLOPS` `gate+up`) with `rem_split = 96` compact worklist + `5 blk/SM` non-GLU `BN=64`; `gpt-oss:20B` `pp2048 @ d0` 1,529.5 -> 1,563.1 t/s (+2.2%), `pp512` 1,344.5 -> 1,367.7 t/s, `pp2048 @ d4k` 1,277.3 -> 1,293.3 t/s |
 | `0029` unified direct-`LDS` helper for staged MMVQ kernels *(fork)* | `__CUDA_ARCH__ == 600` | factors `gp100_lds_reader` to remove `(uintptr_t)` `__shared__` erasure (`0` generic `LD.E` left) across `q6_K`/`q6_K_nc`/`q3_K`/`b32_nc`/`q3_K_nc` + `b32`, dropping regs up to `-65` (`q6_K<8>` `202 -> 137`) and `q3_K_nc` stack spills; unlocks `Q6_K_nc` `5..8` cols (`n=5` 1.66x vs generic) & `IQ4_NL_nc` `2..3` cols (+17–27%); `MUL_MAT` `q6_K` +10–17%, `q3_K` +3–15%, `q8_0` +1.7–6.0%, `iq4_nl n=1` +4.2% |
 | `0030` extract `mmq-gp100.cu` TU + `Q8_0`/`Q4_0` MoE prefill *(fork)* | `__CUDA_ARCH__ == 600` | splits MoE prefill GEMM out of `mmvq-gp100.cu` (`3,966 -> 2,661` lines, `-33%`, parallel TU compile) into `mmq-gp100.{cu,cuh}` and factors pluggable `gp100_mmq_a_loader` (`MXFP4`, `Q8_0`, `Q4_0`; `STACK:0` across all 75 kernels, `MXFP4` `b128` `REG:80`, `Q8_0` `REG:79`, `Q4_0` `REG:78`); `Q4_0` `MUL_MAT_ID` **2.23–4.43x** (up to `14.25 TFLOPS` fused `gate+up`), `Q8_0` **1.77–3.09x** (up to `13.61 TFLOPS` fused `gate+up`), `MXFP4` `gpt-oss:20B` `pp2048` `1,563.2 t/s` / `pp512` `1,366.4 t/s` (zero regression) |
+| `0031` broaden `fattn-gemm.cu` (asymmetric `D/DV`, `softcap`, `mask->ne[3]`) + skip masked KV chunks *(fork)* | `cc < 700` | lifts `K->ne[0] != V->ne[0]` (unlocking MLA `192/128` **2.25–2.30x** up to `11.02 TFLOPS` and `576/512` **2.69–2.78x** up to `14.16 TFLOPS`), adds templated `logit_softcap` (Gemma 2/3 `D=256` **1.84–2.05x** up to `10.83 TFLOPS`, 0 instructions added when `softcap==0`), adds multi-seq `mask->ne[3]` indexing, and skips 100%-`-inf` KV chunks (`gpt-oss:20B` `50%`-masked `kv-unified` **1.98–1.99x** vs `0030` / **2.42–2.59x** vs tile; `SWA-128` **7.35x** vs `0030`; full unmasked parity `+0.09%`) |
 
-See [`../docs/mxfp4-and-gpt-oss.md`](../docs/mxfp4-and-gpt-oss.md) for the full write-up of fork patches `0021`–`0030` and [`../docs/negative-results.md`](../docs/negative-results.md) for negative results.
+See [`../docs/mxfp4-and-gpt-oss.md`](../docs/mxfp4-and-gpt-oss.md) for the full write-up of fork patches `0021`–`0031` and [`../docs/negative-results.md`](../docs/negative-results.md) for negative results.
 
 `0005` targets the f32<->f16 conversions that feed the cuBLAS prefill path.
 `convert_unary` handles arbitrary strides one element per thread, and the

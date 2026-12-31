@@ -1,6 +1,6 @@
-# Fork extensions (`patches/0021`–`0030`): MXFP4/MoE, `gpt-oss:20B`, and GP100 FlashAttention
+# Fork extensions (`patches/0021`–`0031`): MXFP4/MoE, `gpt-oss:20B`, and GP100 FlashAttention
 
-This fork (`Ninnamon12/p100-llama-cpp`) builds on upstream [`qr0n/p100-llama-cpp`](https://github.com/qr0n/p100-llama-cpp) (`b10660` + `patches/0001`–`0020`) with ten additional `sm_60` patches (`0021`–`0030`). All measurements below were taken on a single **Tesla P100-PCIE-16GB** (PCIe 3.0 x4, CUDA 12.4.1, driver `580.196.07`, Ubuntu 26.04.1 LTS) running **`gpt-oss:20B` MXFP4** (`24` layers, `D=DV=64`, `64` Q / `8` KV heads, `32` experts top-4, `K=2880`, 12 SWA-128 + 12 full-attention layers with `attn_sinks`, `201,088`-vocab `Q8_0` `output.weight`).
+This fork (`Ninnamon12/p100-llama-cpp`) builds on upstream [`qr0n/p100-llama-cpp`](https://github.com/qr0n/p100-llama-cpp) (`b10660` + `patches/0001`–`0020`) with eleven additional `sm_60` patches (`0021`–`0031`). All measurements below were taken on a single **Tesla P100-PCIE-16GB** (PCIe 3.0 x4, CUDA 12.4.1, driver `580.196.07`, Ubuntu 26.04.1 LTS) running **`gpt-oss:20B` MXFP4** (`24` layers, `D=DV=64`, `64` Q / `8` KV heads, `32` experts top-4, `K=2880`, 12 SWA-128 + 12 full-attention layers with `attn_sinks`, `201,088`-vocab `Q8_0` `output.weight`).
 
 ---
 
@@ -20,11 +20,11 @@ This fork (`Ninnamon12/p100-llama-cpp`) builds on upstream [`qr0n/p100-llama-cpp
 | `q8_0/q8_0` KV `tg128 @ d0` (`0025 → 0027`) | `78.4 t/s` (`0025`) | **`129.49 t/s`** | **+65.2%** (+24.9% over `0026`) |
 | `q8_0/q8_0` KV `tg128 @ d32768` (`0025 → 0027`) | `56.1 t/s` (`0025`) | **`99.70 t/s`** | **+77.7%** (+19.6% over `0026`) |
 
-All new device paths are guarded to `sm_60` (`GGML_CUDA_CC_PASCAL`) and carry runtime kill switches. `tools/verify-source.sh` passes (`OK: llama.cpp/ == b10660 + 30 patches`).
+All new device paths are guarded to `sm_60` (`GGML_CUDA_CC_PASCAL`) and carry runtime kill switches. `tools/verify-source.sh` passes (`OK: llama.cpp/ == b10660 + 31 patches`).
 
 ---
 
-## What worked (patches `0021`–`0030`)
+## What worked (patches `0021`–`0031`)
 
 ### `0021` — Relax `Q8_0`/`IQ4_NL` MMVQ and `RMSNorm` to `K % 32 == 0`
 Models whose hidden size is a multiple of 32 but not `QK_K = 256` (such as `gpt-oss:20B` with `K = 2880`, where `Q8_0` rows are `3060` bytes = 4-byte aligned) previously bypassed `gp100_mmvq_b32` and `gp100_rms_norm_mul`.
@@ -158,6 +158,24 @@ Splits the ~1,300-line MoE prefill GEMM out of `mmvq-gp100.cu` into its own tran
   - `llama-bench gpt-oss-20b-MXFP4` (`-ngl 99 -fa 1 -b 2048 -ub 2048`): `pp512` **`1,366.42 ± 5.88 t/s`** (`0028`: `1,367.69 ± 6.63`), `pp2048` **`1,563.20 ± 1.66 t/s`** (`0028`: `1,563.05 ± 0.28`, zero regression).
   - Correctness: `test-backend-ops test` `MUL_MAT_ID` (`mxfp4|q8_0|q4_0`) **`223/223`**, `MUL_MAT_ID_FUSION` **`3/3`**, `MUL_MAT` **`153/153`**, plus skewed-routing `BN=128/64/32` + fused `SWIGLU`/`GEGLU`/`SWIGLU_OAI`/bias stress suite **`60/60`** (`NMSE ≤ 1.24e-4`, `0` NaNs).
 - **Kill switch:** `GGML_CUDA_GP100_MMQ_DISABLE=1`.
+
+### `0031` — Broaden `fattn-gemm.cu` across models and skip fully-masked KV chunks
+Lifts stale guardrails in `ggml_cuda_flash_attn_ext_gemm_supported` that blocked major model families (MLA, Gemma 2/3, multi-sequence batches) and avoids running `QK^T` + `softmax` + `PV` on 100%-`-inf` masked KV chunks:
+- **Asymmetric head dimensions (`K->ne[0] != V->ne[0]`):** Removes the `K->ne[0] != V->ne[0]` rejection to unlock DeepSeek/Kimi MLA (`DKQ=192, DV=128` and `DKQ=576, DV=512`, including `v_is_view_of_k` views) and Mistral (`320/256`), aligns the `PREC=32` small-dim gate to `std::min(K->ne[0], V->ne[0]) < 128`, and checks `t->nb[1] % ggml_type_size(t->type) == 0` for strided K/V dequantizers.
+- **`logit_softcap` support (Gemma 2/3):** Templates `fattn_gemm_softmax<block_size, T, bool use_softcap>` so `logit_softcap == 0.0f` adds zero instructions, and applies `logit_softcap * tanhf((4.0f / logit_softcap) * S)` strictly **before** adding `mask` so `-inf` mask entries are never squashed by `tanhf`.
+- **Multi-sequence masks (`mask->ne[3] >= 1`):** Keeps per-head `mask->ne[2] != 1` declined while indexing per sequence via `(s % mask->ne[3]) * mask->nb[3]` (matching `fattn-tile.cuh`), computing `mask_first`/`chunk_active` once before the loop when `mask->ne[3] == 1` or per sequence when `mask->ne[3] > 1`.
+- **Skip fully-masked KV chunks:** Extends `fattn_gemm_mask_first_nz` to record a `uint8_t chunk_active[n_chunks]` array in the same pass over `mask` (marking chunk `ci` active iff any row has `!(mf <= -FLT_MAX/4)`, treating `NaN` conservatively as active), copies the `<= 128 B` vector D2H once per sequence (guarded against CUDA stream capture), and `continue`s past `chunk_active[ci] == 0`. All-masked inputs produce exact `0.0` with `0` NaNs both with and without `sinks` (`fattn_gemm_finalize` and `fattn_gemm_finalize_T`).
+- **Measured (`1× Tesla P100-PCIE-16GB`, CUDA 12.4.1, F16 KV, `0031` vs `0030` / `GGML_CUDA_FA_GEMM=0` tile, `0` NaNs):**
+  - MLA `192/128` (`v_is_view_of_k=1`): `nt=512, kv=8k` `10.02 → 4.45 ms` (**2.25×**, `9.65 TFLOPS`, `NMSE 3.99e-6`); `nt=2048, kv=8k` `36.30 → 15.76 ms` (**2.30×**, `10.90 TFLOPS`); `nt=2048, kv=16k` `71.26 → 31.19 ms` (**2.28×**, `11.02 TFLOPS`; `PREC=32`: `58.51 ms`, `1.22×`, `NMSE 2.47e-7`).
+  - MLA `576/512` (`v_is_view_of_k=1`): `nt=512, kv=8k` `28.78 → 10.69 ms` (**2.69×**, `13.66 TFLOPS`); `nt=1024, kv=16k` `114.66 → 41.26 ms` (**2.78×**, **`14.16 TFLOPS`**, `NMSE 5.18e-6`; `PREC=32`: `82.51 ms`, `1.39×`); `nt=2048, kv=16k` `113.47 → 41.34 ms` (**2.74×**, **`14.13 TFLOPS`**).
+  - Gemma `D=256, logit_softcap=50.0`: `nt=1024, kv=8k` `13.22 → 7.20 ms` (**1.84×**, `9.54 TFLOPS`); `nt=2048, kv=16k` `51.99 → 25.39 ms` (**2.05×**, `10.83 TFLOPS`, `NMSE 1.42e-5`; `PREC=32`: `46.16 ms`, `1.13×`).
+  - `gpt-oss:20B` `D=64, GQA=8, sinks`, `nt=2048`:
+    - `50%`-masked `kv-unified` (`kv=16k`): `79.78 ms` (`0030`) / `97.10 ms` (tile) → **`40.21 ms`** (**1.98×** vs `0030`, **2.42×** vs tile, bit-identical to `0030`).
+    - `50%`-masked `kv-unified` (`kv=32k`): `158.99 ms` (`0030`) / `207.21 ms` (tile) → **`79.99 ms`** (**1.99×** vs `0030`, **2.59×** vs tile, bit-identical to `0030`).
+    - `SWA-128` (`kv=16k`, 7/8 chunks `-inf`): `79.76 ms` (`0030`) → **`10.85 ms`** (**7.35×** vs `0030`).
+    - Full unmasked (`kv=16k`, 0 chunks skipped): `77.14 → 77.21 ms` (parity, `+0.09%`).
+  - Correctness: `test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT`: **`2,936/2,936` passed** in default `PREC=16` and **`2,936/2,936` passed** in `GGML_CUDA_FA_GEMM_PREC=32`; targeted suite (`192/128`, `576/512`, `320/256`, `128/64`, `softcap=30/50`, `mask->ne[3]=2/4` + wraparound, first/mid/half/SWA/all-`-inf` ± `sinks`): **`20/20` passed** (`PREC=16`, `NMSE 8.1e-7..2.4e-5`, exact `0.0` on all-`-inf`) and all `fattn-gemm` cases passed in `PREC=32` (`NMSE 2.5e-9..1.8e-5`, exact `0.0`).
+- **Kill switch:** `GGML_CUDA_FA_GEMM=0`.
 
 ---
 

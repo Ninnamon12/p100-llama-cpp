@@ -1,6 +1,6 @@
-# Further Improvements & Roadmap (`0031+`)
+# Further Improvements & Roadmap (`0032+`)
 
-_Last updated: 2026-12-30. Grounded in `qr0n/p100-llama-cpp` (`b10660` + `patches/0001`–`0020`) and fork patches `0021`–`0030` (`Ninnamon12/p100-llama-cpp`)._
+_Last updated: 2026-12-30. Grounded in `qr0n/p100-llama-cpp` (`b10660` + `patches/0001`–`0020`) and fork patches `0021`–`0031` (`Ninnamon12/p100-llama-cpp`)._
 
 ---
 
@@ -31,7 +31,7 @@ Keep upstream PRs tightly scoped rather than bundling all 8 patches together:
 
 ---
 
-## 3. Phase 2 — Broadening Patches (`0029`–`0033`)
+## 3. Phase 2 — Broadening Patches (`0029`–`0034`)
 
 ### `0029` — Port `0027`'s direct-`LDS` fix to the remaining 5 staged MMVQ kernels _(Done)_
 - **Target:** `llama.cpp/ggml/src/ggml-cuda/mmvq-gp100.cu` (`gp100_mmvq_q6_K`, `gp100_mmvq_q6_K_nc`, `gp100_mmvq_q3_K`, `gp100_mmvq_b32_nc`, `gp100_mmvq_q3_K_nc`, plus `gp100_mmvq_b32`).
@@ -55,7 +55,19 @@ Keep upstream PRs tightly scoped rather than bundling all 8 patches together:
   - `llama-bench gpt-oss-20b-MXFP4`: `pp512` `1,366.42 ± 5.88 t/s`, `pp2048` `1,563.20 ± 1.66 t/s` (`0028` parity).
   - Correctness: `MUL_MAT_ID` `223/223`, `MUL_MAT_ID_FUSION` `3/3`, `MUL_MAT` `153/153`, skewed-routing `BN=128/64/32` + fused GLU/bias `60/60`, `tools/verify-source.sh` passes (`b10660 + 30 patches`).
 
-### `0031` — Broaden `0022`/`0024` MoE `MUL_MAT_ID` decode (`n = 1..8`) to all GP100 quants
+### `0031` — Broaden `fattn-gemm.cu` across models + skip fully-masked KV chunks _(Done)_
+- **Target:** `llama.cpp/ggml/src/ggml-cuda/fattn-gemm.cu`.
+- **Implemented:**
+  - Lifted `K->ne[0] != V->ne[0]` (unlocking MLA `192/128`, `576/512`, and `320/256`, including `v_is_view_of_k`), aligned the `PREC=32` gate to `std::min(K->ne[0], V->ne[0]) < 128`, and validated `t->nb[1] % ggml_type_size(t->type) == 0`.
+  - Added `template <..., bool use_softcap>` to `fattn_gemm_softmax` applying `logit_softcap * tanhf((4.0f / logit_softcap) * S)` strictly before adding `mask` (zero extra instructions when `logit_softcap == 0.0f`).
+  - Added multi-sequence mask support (`mask->ne[3] >= 1`, indexing `(s % mask->ne[3]) * mask->nb[3]`, while keeping per-head `mask->ne[2] != 1` declined).
+  - Extended `fattn_gemm_mask_first_nz` to emit `uint8_t chunk_active[n_chunks]` (`<= 128 B` D2H once per sequence, guarded against CUDA stream capture) and skipped chunks with `chunk_active[ci] == 0` (verified exact `0.0` / `0` NaNs on all-`-inf` masks ± `sinks`).
+- **Measured (`0031` vs `0030` / tile, F16 KV, `0` NaNs):**
+  - MLA `192/128` (`v_view`): **2.25–2.30×** (up to `11.02 TFLOPS`); MLA `576/512` (`v_view`): **2.69–2.78×** (up to `14.16 TFLOPS`); Gemma `D=256, softcap=50`: **1.84–2.05×** (up to `10.83 TFLOPS`).
+  - `gpt-oss:20B` `D=64, GQA=8, sinks`, `nt=2048`: `50%`-masked `kv-unified` `kv=16k/32k` **1.98–1.99×** vs `0030` (**2.42–2.59×** vs tile); `SWA-128` `kv=16k` **7.35×** vs `0030`; full unmasked `kv=16k` parity (`+0.09%`).
+  - Correctness: `test-backend-ops FLASH_ATTN_EXT` **`2,936/2,936`** (`PREC=16`) and **`2,936/2,936`** (`PREC=32`), targeted edge-case suite `20/20` (`PREC=16`), `tools/verify-source.sh` passes (`b10660 + 31 patches`).
+
+### `0032` — Broaden `0022`/`0024` MoE `MUL_MAT_ID` decode (`n = 1..8`) to all GP100 quants
 - **Target:** `mmvq-gp100.cu` (`L1866` `if (ids) return false;`), `mmvq.cu` (`L287` `get_mmvq_mmid_max_batch`), and `ggml-cuda.cu` (`L4444` `MXFP4`-only gate on `gp100_moe_sum_add`).
 - **Mechanism:**
   - Add `s16` half-block sums to `gp100_prep_act_2d` (for `Q6_K`).
@@ -63,18 +75,14 @@ Keep upstream PRs tightly scoped rather than bundling all 8 patches together:
   - Raise `get_mmvq_mmid_max_batch` from `4 → 8` for all GP100-supported types (also closing the `n=5..8` low-occupancy `Q8_0` `BN=32` gap from `0030`) and generalize `0024`'s post-`down_proj` `gp100_moe_sum_add` beyond `MXFP4`.
 - **Expected impact:** Moves all non-MXFP4 MoE models (`Qwen3-30B-A3B`, `Qwen3-Coder-Next`, `Qwen3.5-MoE`, `Mixtral`, `DeepSeek`, `GLM-4.5-Air`, `Llama-4`) off emulated-`dp4a` `mul_mat_vec_q` for batch `1..8`.
 
-### `0032` — Extend `mmq-gp100.cu` A-tile loaders to K-quants (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`)
+### `0033` — Extend `mmq-gp100.cu` A-tile loaders to K-quants (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`)
 - **Target:** `mmq-gp100.cu` (building directly on `0030`'s pluggable `gp100_mmq_a_loader` trait).
 - **Mechanism:** Add `QK_K = 256` A-tile loader specializations folding super-block scale and min (`d * sc * q - dmin * m`) directly into FP16 `A_sh` during `BK=32` tile staging so the `B_sh` gather, `BN=128`/`64`/`32` MMA loop, and fused GLU/bias epilogue remain completely unchanged.
 - **Expected impact:** Brings `0023`/`0028`/`0030`'s `2.5–4.4×` MoE prefill speedup to `Q4_K_M`/`Q5_K_M`/`Q6_K`/`IQ4_XS` quantized MoE models.
 
-### `0033` — Generalize `fattn-gemm.cu` & tune `fattn-tile.cuh` for P100
+### `0034` — `fattn-gemm` CUDA 12.6–12.9 re-test & `fattn-tile.cuh` / `fattn-vec.cuh` P100 tuning
 - **`fattn-gemm.cu`:**
   - Re-test `GGML_CUDA_FA_GEMM_PREC=16` on CUDA 12.6/12.8/12.9 now that `0025` fixed the `red[0]` WAR race in `fattn_gemm_softmax` (could remove the `-17%` to `-27%` `PREC=32` penalty from `0015` on non-12.4 toolchains).
-  - Lift `K->ne[0] != V->ne[0]` (L517) to unlock DeepSeek/Kimi MLA (`192/128`, `576/512`) and `320/256` (`D` and `DV` are already tracked separately).
-  - Add `logit_softcap` support (L527) in `fattn_gemm_softmax` pass 1 for Gemma 2/3 long-context prefill.
-  - Add `mask->ne[3]` stride support (L539) for multi-sequence prefill batches.
-  - Skip fully-masked KV chunks in the chunk loop (L685) to save ~50% on causal self-prefill and most chunks on SWA.
 - **`fattn-tile.cuh` & `fattn-vec.cuh`:**
   - Sweep P100 `nbatch_fa`/`nbatch_K`/`nthreads`/`occupancy` parameters in `ggml_cuda_fattn_tile_get_config_nvidia_fp16` (L21–L95) for `D ∈ {64, 128, 256}` (currently generic `nbatch_K = 64, occupancy = 2`; `0010` gained `-10.3%` on `D=256 GQA=6` from `nbatch_K = 128`).
   - Add `sm_60` `HFMA2` `Q4_0` K-cache fallback in `fattn-vec.cuh` (mirroring `0026`'s `Q8_0` path).

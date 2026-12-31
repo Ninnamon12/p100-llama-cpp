@@ -13,9 +13,9 @@ This repo ships a ready-to-build llama.cpp with every patch already applied:
     # two P100s: tensor split is where patches 0003/0004 apply
     llama.cpp/build/bin/llama-server -m model.gguf -ngl 99 -sm tensor
 
-`llama.cpp/` is upstream **`b10660`** plus `patches/0001`-`0030` (`0001`-`0020` from
+`llama.cpp/` is upstream **`b10660`** plus `patches/0001`-`0031` (`0001`-`0020` from
 upstream [`qr0n/p100-llama-cpp`](https://github.com/qr0n/p100-llama-cpp) plus fork
-extensions `0021`-`0030`), nothing else; `tools/verify-source.sh` re-derives it from
+extensions `0021`-`0031`), nothing else; `tools/verify-source.sh` re-derives it from
 upstream and diffs to prove that.
 
 What you get depends on your setup:
@@ -26,7 +26,7 @@ What you get depends on your setup:
 | any P100 (sm_60), `q8_0` KV cache (`-ctk q8_0 -ctv q8_0`, `D ∈ {64,128,256}`) | `0026` + `0027` (fork) | direct-tile `Q8_0 -> half2` FlashAttention + `fattn-vec` `HFMA2` fallback (0 MiB FP16 staging): **`gpt-oss:20B` `q8_0` decode `tg128 @ d0` 78.4 -> 129.5 t/s (+65.2%), `@ d32k` 56.1 -> 99.7 t/s (+77.7%)**; `Qwen3.8` `D=256` `q8_0` FA **2.34–2.61x faster**, reclaiming ~1.44 GiB VRAM on 16 GB P100 — see [`docs/mxfp4-and-gpt-oss.md`](docs/mxfp4-and-gpt-oss.md) |
 | any P100 (sm_60), quantized model | `0007` + `0008` | fp16 matrix-vector path: **Llama-3.1-8B Q4_K_M tg 39.3 -> 79.6, i.e. 2.03x**; qwen3.8-27b tg 25.0 -> 33.7 on two cards, MTP 26.2 -> 40.9 tok/s on real prompts, *more* accurate than stock — see [`docs/fp16-mmvq.md`](docs/fp16-mmvq.md) |
 | any P100, several sequences at once (`llama-server --parallel N`, concurrent agents) | `0011` (on top of `0007`-`0009`), then `0016` | batched decode on the fp16 and fused paths: **qwen3.8-27b, 4 concurrent agents 16.0 -> 20.3 tok/s each (58.7 -> 72.9 aggregate)**, one agent unchanged — see [`docs/concurrent-decode.md`](docs/concurrent-decode.md). `0016` adds multi-column Q3_K and large-matrix Q8_0 kernels: +1.7% more at 4 sequences, and MTP verification on those types leaves the int8 path |
-| any pre-Volta card, long context | `0010`, **code from [Kmic-68's fork](https://github.com/Kmic-68/llama.cpp)** | cuBLAS-GEMM flash attention for long prefill plus GQA-6 tile kernels: **qwen3.8-27b pp2048 at 32k depth 285.6 -> 352.9 (+23.6%)** on cuBLAS 12.4, perplexity unchanged; on any other cuBLAS `0015` runs it in fp32, which gives 295 (+3.4%) — see [`docs/long-context-attention.md`](docs/long-context-attention.md) |
+| any pre-Volta card, long context (incl. MLA, Gemma softcap, multi-seq, SWA / `kv-unified`) | `0010` ([Kmic-68](https://github.com/Kmic-68/llama.cpp)) + `0025`, `0031` (fork) | cuBLAS-GEMM flash attention for long prefill plus GQA-6 tile kernels: **qwen3.8-27b pp2048 at 32k depth 285.6 -> 352.9 (+23.6%)** on cuBLAS 12.4 (`0015` runs fp32 on other cuBLAS: 295, +3.4%); `0031` unlocks MLA (`192/128` **2.25–2.30x**, `576/512` **2.69–2.78x**, up to `14.16 TFLOPS`), Gemma 2/3 `logit_softcap` (**1.84–2.05x**), multi-seq masks, and skips 100%-`-inf` KV chunks (`gpt-oss:20B` `50%`-masked **1.98–1.99x** vs `0030` / **2.42–2.59x** vs tile) — see [`docs/long-context-attention.md`](docs/long-context-attention.md) and [`docs/mxfp4-and-gpt-oss.md`](docs/mxfp4-and-gpt-oss.md) |
 | any P100, Qwen3.8 / Qwen3-Next style gated delta-net model | `0009` (on top of `0007`/`0008`) | the recurrent-state plumbing folded into its kernels: **qwen3.8-27b real-use decode 32.3 -> 35.3 tok/s (+9.1%)**, 480 fewer kernel launches per token, output bit-identical — see [`docs/delta-net-fusions.md`](docs/delta-net-fusions.md). `0018` packs 4 state columns per warp in prefill: **pp2048 446.7 -> 463.8 (+3.8%)**, also bit-identical |
 | one P100, K-quant model (Q4_K_M etc.) | `0001` + `0002` | the big decode win, e.g. +33% tg on Llama-3.1-8B |
 | any P100 | `0005`, and the default f16 KV cache (or `0026`'s direct-tile `-ctk q8_0 -ctv q8_0` when VRAM is tight) | ~+5% prompt processing; f16 KV stays ~4–8% faster on decode when it fits (vs +24% before `0026`'s direct-tile `q8_0/q8_0` path) |
@@ -223,7 +223,7 @@ GLU, and scaled `MUL_MAT`/GLU from fusing and falling back to int8 `mul_mat_vec_
 on GP100 (`test-backend-ops` `MUL_MAT_VEC_FUSION` 446/446 pass; `nvprof` shows 0
 fused int8 fallbacks across all 7 GP100 quant types while plain SwiGLU stays fused).
 
-**Fork extensions (`0021`–`0030`, `Ninnamon12/p100-llama-cpp`)** — see
+**Fork extensions (`0021`–`0031`, `Ninnamon12/p100-llama-cpp`)** — see
 [`docs/mxfp4-and-gpt-oss.md`](docs/mxfp4-and-gpt-oss.md) for full details, kill
 switches, and negative results:
 
@@ -269,6 +269,14 @@ switches, and negative results:
   MoE prefill **2.23–4.43x**, up to `14.25 TFLOPS` fused `gate+up`; `Q8_0` **1.77–3.09x**,
   up to `13.61 TFLOPS`; `MXFP4` matches `0028` at `1,563.2 t/s` `pp2048` / `1,366.4 t/s`
   `pp512`).
+- **`0031`** broadens `fattn-gemm.cu` across model families and skips fully-masked (`-inf`)
+  KV chunks: lifts `K->ne[0] != V->ne[0]` (unlocking MLA `192/128` **2.25–2.30x** up to
+  `11.02 TFLOPS`, `576/512` **2.69–2.78x** up to `14.16 TFLOPS`, and `320/256`), adds
+  zero-overhead templated `logit_softcap` (Gemma 2/3 `D=256` **1.84–2.05x** up to
+  `10.83 TFLOPS`), adds multi-sequence `mask->ne[3]` indexing, and tracks `chunk_active` in
+  `fattn_gemm_mask_first_nz` to skip 100%-`-inf` chunks (`gpt-oss:20B` `50%`-masked
+  `kv-unified` **1.98–1.99x** vs `0030` / **2.42–2.59x** vs tile; `SWA-128` **7.35x** vs
+  `0030`; `2,936/2,936` `FLASH_ATTN_EXT` pass in both `PREC=16` and `PREC=32`).
 
 `0001` and `0002` are 61 added lines across two files: one architecture-neutral,
 the other guarded to GP100 and byte-identical SASS on every other card. `0003` and
@@ -478,7 +486,7 @@ hence the explicit gcc-13.
 
 | path | |
 |---|---|
-| `llama.cpp/` | upstream `b10660` + all 30 patches (`0001`–`0030`), ready to build |
+| `llama.cpp/` | upstream `b10660` + all 31 patches (`0001`–`0031`), ready to build |
 | `build.sh` | CUDA 12 / sm_60 build of `llama.cpp/`; `CUDA_ARCH`, `JOBS` overridable |
 | `tools/verify-source.sh` | re-derives `llama.cpp/` from upstream + `patches/` and diffs it |
 | `bench/sweep.cu` | self-verifying arithmetic and bandwidth sweep for GP100 — the source of the fp16-vs-int8 numbers above |
