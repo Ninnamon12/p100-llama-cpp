@@ -67,6 +67,61 @@ It does not happen with cuBLAS 12.4. `0015` keeps fp16 on 12.4 and runs fp32 on
 every other version; the server log says which. If you see it on 12.4, set
 `GGML_CUDA_FA_GEMM_PREC=32` and please report it.
 
+**Diagnostic Audit Advisory (`0001`–`0032` — fixes pending in Patch `0033`)** —
+a full static SASS (`6,772` `sm_60` kernels), live P100 A/B crossover, and
+pre-Volta correctness audit of `b10660 + patches/0001..0032` found several hidden
+bugs and crossover regressions that users of these patches (both this fork and
+upstream `0001`–`0020`) should be aware of before Patch `0033` lands. See
+[`docs/gp100-audit-0001-0032.md`](docs/gp100-audit-0001-0032.md) for full SASS
+proofs, line numbers, live benchmarks, and confirmed-clean areas.
+
+- **CRITICAL (`P0-1`, live-verified 100% NaN): `D=64`, `gqa ∈ {6, 8}` with
+  quantized KV cache (`-ctk q4_0 -ctv q4_0` or `GGML_CUDA_FA_TILE_Q8_0=0`) at
+  `nkv >= ~1024`.** In `fattn-vec.cuh:153,539`, `__shared__ float KQ[512]`
+  (`2,048 B`) is written up to `KQ[1023]` (`4,096 B`), clobbering `Q_h2_s`,
+  `Q_off_s`, `Q_post_s`, and `KQ_max_shared` on every KV iteration after the
+  first (`4,096/4,096` NaNs reproduced live on P100 at `nkv=4096` for
+  `gpt-oss:20B` `q4_0`). **Workaround until `0033`:** use `-ctk f16 -ctv f16` or
+  `-ctk q8_0 -ctv q8_0` (which uses `fattn-tile` direct-tile on `D=64` and is
+  unaffected).
+- **Other correctness & build advisories (`P0-2`..`P0-8`):**
+  - `0005` (`convert.cu:472`): `conv_vec_t` hardcodes `__align__(16)` for
+    `half`/`nv_bfloat16` (8 B payload + 8 B padding UB).
+  - `0010`/`0012`/`0026` (`fattn.cu:524,571` + `fattn-tile.cuh:1532,1571`):
+    `get_alloc_size(device)` reads `ggml_cuda_get_device()` instead of `device`,
+    which can under-allocate KV staging (GPU OOB) or waste up to 512 MiB on
+    heterogeneous multi-GPU systems (e.g., P100 + non-P100).
+  - Multi-arch builds (`0002`, `0007`–`0030`): always include `60` in `CUDA_ARCH`
+    when targeting a P100 (host `cc == GGML_CUDA_CC_PASCAL` checks will otherwise
+    invoke `NO_DEVICE_CODE` traps); `CUDA_ARCH="60;61"` also hits a `>48 KB`
+    smem error in `fattn-tile.cuh` GQA-6 (`0010`/`0012`), and `fattn-gemm`
+    (`0010`/`0015`) lacks a Maxwell/`sm_61` FP16 guard.
+  - `0003`/`0006` (`allreduce.cu:566-572`): `cudaMemset` on default stream 0
+    races with `cudaStreamNonBlocking` compute streams on the first AllReduce
+    (potential startup deadlock).
+  - `0002` (`mmvq.cu:568,721`): `rows_per_cuda_block` (`2`/`4`) lacks a row
+    clamp for matrices whose `nrows` is not divisible by `2`/`4`.
+  - `0009`/`0011`/`0024` (`ggml-cuda.cu`, `mmvq-gp100.cu`): graph-fusion overlap
+    & `skip_conv_plumbing` window edge cases, `gp100_act_cache` multi-context /
+    in-place aliasing + missing `c.ncols` in `gated_norm`, `fattn-vec` `Q_off`
+    unzeroed for extreme inputs, and FP16 accumulator/scale overflow edges in
+    `mmq-gp100`/`mmvq-gp100`.
+- **Verified performance crossovers to be tuned in `0033`/`0034` (`P1-1`..`P1-7`):**
+  - `fattn-gemm` regresses `+7.6%..+56.3%` at `nt=128..256` (`D=64/128`,
+    `PREC=16`) and `+10.5%..+55.5%` across `nt=128..1024` (`D=128`, `PREC=32`)
+    now that `0032` sped up `fattn-tile` (`SWA-128` still wins `1.21×–4.33×`).
+  - Dense `MXFP4` MMVQ regresses `+20.4%..+32.5%` at `n=5..8` (MoE `MUL_MAT_ID`
+    is unaffected and wins `1.66–4.13×`); `Q8_0` `b32_nc` regresses
+    `+12.2%..+19.6%` at `n=5..8` on `2880×2880`; `Q8_0` MMQ regresses
+    `+8.7%..+17.0%` at `avg_toks_exp <= 2`; `nrows=512` `Q6_K`/`Q3_K`/`IQ4_XS`
+    regress `+4%..+19%`; `Q4_0` `fattn-vec` hits `45–134 KB` loops + `416–768 B`
+    spills (direct-tile `Q4_0` planned for `0034`).
+- **Verified clean:** `0/6,772` kernels exceed `48 KB` smem; `0` generic
+  `LD.E`/`ST.E` across all `gp100_*` kernels; `0032` `fattn-tile` `D=64` has
+  zero short-KV regression and `Q8_0` direct-tile wins `1.48×–4.71×` across all
+  `kv >= 256`; `MXFP4`/`Q4_0` MMQ win `1.12×–4.68×` at every `n >= 8`;
+  `Q4_K`/`Q5_K`/`IQ4_NL` MMVQ are clean.
+
 **Do not set `GGML_CUDA_P2P`** — on a dual-socket P100 box it is a 10.7x
 regression (see below). Numbers everywhere in this README were measured on one
 machine (2x P100-PCIE-16GB on different CPU sockets, 250 W cap); yours will
