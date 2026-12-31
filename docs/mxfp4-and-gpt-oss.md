@@ -1,6 +1,6 @@
-# Fork extensions (`patches/0021`–`0031`): MXFP4/MoE, `gpt-oss:20B`, and GP100 FlashAttention
+# Fork extensions (`patches/0021`–`0032`): MXFP4/MoE, `gpt-oss:20B`, and GP100 FlashAttention
 
-This fork (`Ninnamon12/p100-llama-cpp`) builds on upstream [`qr0n/p100-llama-cpp`](https://github.com/qr0n/p100-llama-cpp) (`b10660` + `patches/0001`–`0020`) with eleven additional `sm_60` patches (`0021`–`0031`). All measurements below were taken on a single **Tesla P100-PCIE-16GB** (PCIe 3.0 x4, CUDA 12.4.1, driver `580.196.07`, Ubuntu 26.04.1 LTS) running **`gpt-oss:20B` MXFP4** (`24` layers, `D=DV=64`, `64` Q / `8` KV heads, `32` experts top-4, `K=2880`, 12 SWA-128 + 12 full-attention layers with `attn_sinks`, `201,088`-vocab `Q8_0` `output.weight`).
+This fork (`Ninnamon12/p100-llama-cpp`) builds on upstream [`qr0n/p100-llama-cpp`](https://github.com/qr0n/p100-llama-cpp) (`b10660` + `patches/0001`–`0020`) with twelve additional `sm_60` patches (`0021`–`0032`). All measurements below were taken on a single **Tesla P100-PCIE-16GB** (PCIe 3.0 x4, CUDA 12.4.1, driver `580.196.07`, Ubuntu 26.04.1 LTS) running **`gpt-oss:20B` MXFP4** (`24` layers, `D=DV=64`, `64` Q / `8` KV heads, `32` experts top-4, `K=2880`, 12 SWA-128 + 12 full-attention layers with `attn_sinks`, `201,088`-vocab `Q8_0` `output.weight`).
 
 ---
 
@@ -20,11 +20,11 @@ This fork (`Ninnamon12/p100-llama-cpp`) builds on upstream [`qr0n/p100-llama-cpp
 | `q8_0/q8_0` KV `tg128 @ d0` (`0025 → 0027`) | `78.4 t/s` (`0025`) | **`129.49 t/s`** | **+65.2%** (+24.9% over `0026`) |
 | `q8_0/q8_0` KV `tg128 @ d32768` (`0025 → 0027`) | `56.1 t/s` (`0025`) | **`99.70 t/s`** | **+77.7%** (+19.6% over `0026`) |
 
-All new device paths are guarded to `sm_60` (`GGML_CUDA_CC_PASCAL`) and carry runtime kill switches. `tools/verify-source.sh` passes (`OK: llama.cpp/ == b10660 + 31 patches`).
+All new device paths are guarded to `sm_60` (`GGML_CUDA_CC_PASCAL`) and carry runtime kill switches. `tools/verify-source.sh` passes (`OK: llama.cpp/ == b10660 + 32 patches`).
 
 ---
 
-## What worked (patches `0021`–`0031`)
+## What worked (patches `0021`–`0032`)
 
 ### `0021` — Relax `Q8_0`/`IQ4_NL` MMVQ and `RMSNorm` to `K % 32 == 0`
 Models whose hidden size is a multiple of 32 but not `QK_K = 256` (such as `gpt-oss:20B` with `K = 2880`, where `Q8_0` rows are `3060` bytes = 4-byte aligned) previously bypassed `gp100_mmvq_b32` and `gp100_rms_norm_mul`.
@@ -176,6 +176,26 @@ Lifts stale guardrails in `ggml_cuda_flash_attn_ext_gemm_supported` that blocked
     - Full unmasked (`kv=16k`, 0 chunks skipped): `77.14 → 77.21 ms` (parity, `+0.09%`).
   - Correctness: `test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT`: **`2,936/2,936` passed** in default `PREC=16` and **`2,936/2,936` passed** in `GGML_CUDA_FA_GEMM_PREC=32`; targeted suite (`192/128`, `576/512`, `320/256`, `128/64`, `softcap=30/50`, `mask->ne[3]=2/4` + wraparound, first/mid/half/SWA/all-`-inf` ± `sinks`): **`20/20` passed** (`PREC=16`, `NMSE 8.1e-7..2.4e-5`, exact `0.0` on all-`-inf`) and all `fattn-gemm` cases passed in `PREC=32` (`NMSE 2.5e-9..1.8e-5`, exact `0.0`).
 - **Kill switch:** `GGML_CUDA_FA_GEMM=0`.
+
+### `0032` — GP100 `fattn-tile.cuh` config sweep (`D = 64, 128, 256`) + `Q4_0` `fattn-vec.cuh` `HFMA2`
+Replaces the untuned generic `occupancy=2, nbatch_fa=64, nbatch_K=64` tile parameters on GP100 (`sm_60`) for non-GQA-6 shapes and removes emulated `dp4a` from `Q4_0` KV decode in `fattn-vec.cuh`:
+- **Strict GP100 guard (`fattn-tile.cuh`):** Volta (`sm_70`) also calls `ggml_cuda_fattn_tile_get_config_nvidia_fp16` for `nt * gqa <= 16`, so P100-tuned entries live in a dedicated `ggml_cuda_fattn_tile_get_config_nvidia_gp100(DKQ, DV, ncols)` dispatched only when `GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_PASCAL` on host and `__CUDA_ARCH__ == GGML_CUDA_CC_PASCAL && !defined(GGML_USE_MUSA)` on device. Volta+ and `sm_61` keep stock behavior; cross-arch compilation verified clean for `sm_61` and `sm_70`.
+- **Systematic 453-config sweep (`D ∈ {64, 128, 256}`, `ncols ∈ {2, 4, 8, 16, 32}`):** Swept `(nthreads, occupancy, nbatch_fa, nbatch_K)` on `1× Tesla P100-PCIE-16GB` (CUDA 12.4.1, boost-clock matched at `1328 MHz` with 350 ms GPU warmup per binary) across `kv = 2k..32k` for both `F16` and direct-tile `Q8_0` KV. Only 9 zero-spill (`STACK=0`), `<= 29,184 B` static-smem, zero-regression wins were kept (`D=64 nc=2,4,32` and `D=256 nc=2,16,32` stay stock because candidates spilled or regressed on `Q8_0` / prefill):
+  - `( 64,  64,  8)` → `(256, 3, 128,  64)` [`20,480 B`, `REG 72/80`, `3 blk/SM`]: F16 **`-3.8%`** geomean (**`-5.7%`** at `32k`: `159.0 → 150.0 µs`), Q8_0 parity (`+0.05%`, `-2.4%` at `32k`: `191.2 → 186.7 µs`).
+  - `( 64,  64, 16)` → `(256, 3,  64,  64)` [`12,800 B`, `REG 70/77`, `3 blk/SM`]: F16 `-0.5%`, Q8_0 `-1.7%` (`-4.3%` at `16k`).
+  - `(128, 128,  2)` → `( 64, 2,  32, 128)` [` 9,088 B`, `REG 94/167`, `7/6 blk`]: F16 `-0.9%`, Q8_0 **`-21.0%`** (**`-25.8%`** at `32k`).
+  - `(128, 128,  4)` → `(128, 3,  64, 128)` [`18,432 B`, `REG 109/157`, `3 blk`]: F16 `-1.3%`, Q8_0 **`-7.5%`** (**`-12.6%`** at `32k`).
+  - `(128, 128,  8)` → `(128, 5,  32, 128)` [`11,008 B`, `REG 88/96`, `5 blk/SM`]: F16 **`-11.5%`** (**`-16.6%`** at `32k`), Q8_0 `-1.3%`.
+  - `(128, 128, 16)` → `(256, 2,  64, 128)` [`23,040 B`, `REG 119/128`, `2 blk`]: F16 `-2.3%`, Q8_0 parity (`+0.2%`).
+  - `(128, 128, 32)` → `(256, 2,  64, 128)` [`29,184 B`, `REG 127/128`, `2 blk`]: F16 `-1.2%`, Q8_0 `-1.9%`.
+  - `(256, 256,  4)` → `(128, 3,  32, 256)` [`18,944 B`, `REG 143/162`, `3 blk`]: F16 `-1.6%`, Q8_0 **`-10.8%`** (**`-13.4%`** at `32k`).
+  - `(256, 256,  8)` → `(256, 3,  32,  64)` [` 8,960 B`, `REG 80/80`, `3 blk/SM`]: F16 **`-4.0%`** (`-15.0%` at `4k`), Q8_0 **`-3.1%`** (`-16.0%` at `4k`).
+- **`Q4_0` `HFMA2` K-cache path (`fattn-vec.cuh`):** Generalizes `0026`'s `sm_60`-only `gp100_q8_fp16` path to `gp100_q_fp16 = (type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0)` (`q_bias = -8.0f`, unsigned nibble unpack `((uint32_t) v >> shift) & 0x0F0F0F0Fu` into subnormal `half2` `HFMA2`), and silences unused-variable warnings on non-`sm_60` targets.
+- **Measured (`1× Tesla P100-PCIE-16GB`, CUDA 12.4.1, `0031 → 0032`):**
+  - `test-backend-ops perf FLASH_ATTN_EXT`: `D=64 GQA=8 f16 kv=7680` `48.62 → 46.92 µs` (`-3.5%`, `1.04×`); `D=64 GQA=8 q4_0 kv=7680` `211.15 → 194.34 µs` (`-8.0%`, `1.09×`); `D=128 GQA=4 f16 kv=4096` `43.99 → 42.39 µs` (`-3.6%`, `1.04×`); `D=256 GQA=16 q8_0 kv=2048` `43.70 → 35.44 µs` (`-18.9%`, `1.23×`) and `kv=4096` `64.67 → 59.19 µs` (`-8.5%`, `1.09×`).
+  - Standalone `Q4_0` `fattn-vec` decode (`0031 → 0032`): `D=64 GQA=8` `kv=4k/16k/32k` `167.3 → 154.5 µs` (`-7.7%`), `342.6 → 301.8 µs` (`-11.9%`), `597.3 → 523.2 µs` (`-12.4%`); `D=128 GQA=4 kv=16k` `188.1 → 157.7 µs` (**`-16.2%`, `1.19×`**); `D=128 GQA=8 kv=32k` `540.7 → 476.4 µs` (`-11.9%`, `1.13×`); `D=256 GQA=4 kv=16k` `278.1 → 188.4 µs` (**`-32.3%`, `1.48×`**); `D=256 GQA=8 kv=32k` `913.9 → 824.1 µs` (`-9.8%`, `1.11×`).
+  - `cuobjdump -res-usage` audit: `386 flash_attn_tile + 116 flash_attn_ext_vec` kernels checked; max static `SHARED = 32,256 B` (`<= 48 KB`, safe on CUDA 12.4 and 12.8), `STACK = 0` on all 9 tuned shapes (`F16`, `Q8_0`, and `softcap`).
+  - Correctness: `test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT`: **`2,936/2,936` passed** in default `GGML_CUDA_FA_GEMM=1` and **`2,936/2,936` passed** in `GGML_CUDA_FA_GEMM=0`. _(End-to-end `llama-bench` on `gpt-oss:20B` was skipped during verification while production `llama-p100` remained resident.)_
 
 ---
 
