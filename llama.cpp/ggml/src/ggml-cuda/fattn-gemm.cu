@@ -33,6 +33,8 @@
 #include "convert.cuh"
 
 #include <cublas_v2.h>
+#include <algorithm>
+#include <vector>
 
 // Precision, chosen at runtime.
 //
@@ -102,7 +104,7 @@ template <> __device__ __forceinline__ float fattn_gemm_store<float>(const float
 // pattern, and there a read-back probability overflows half to inf and NaNs the output -- a
 // 4096-context perplexity run once went NaN in exactly that way and did not reproduce.
 // Cost of the separate buffer: ~1% of the op, and nkv_c*nt*gqa more elements of scratch.
-template <int block_size, typename T>
+template <int block_size, typename T, bool use_softcap>
 static __global__ void fattn_gemm_softmax(
         const T      * __restrict__ S,          // [nkv_c x nt] per head, column-major: scores
         T            * __restrict__ P,          // out, same layout, a separate buffer: probabilities
@@ -115,7 +117,8 @@ static __global__ void fattn_gemm_softmax(
         const int nkv_off,    // offset of this chunk within the full KV
         const int nt,
         const int64_t s_mask, // mask row stride in elements
-        const int64_t s_head) // per-head stride of S and P in elements
+        const int64_t s_head, // per-head stride of S and P in elements
+        const float logit_softcap)
 {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
@@ -128,10 +131,14 @@ static __global__ void fattn_gemm_softmax(
     // causal mask that is every chunk but the last, which is worth ~7% of the op at 65536 context.
     const half * mh = (float) (nkv_off + nkv_c) > mask_first[t] ? mask + (int64_t) t*s_mask + nkv_off : nullptr;
 
+    // When use_softcap is true, fold 4.0f / logit_softcap so tanhf is applied to the raw scaled
+    // logit strictly BEFORE adding mask (so -inf mask entries are never squashed by tanhf).
+    const float scale_s = use_softcap ? 4.0f / logit_softcap : 4.0f;
+
     __shared__ float red_max[block_size/WARP_SIZE];
     __shared__ float red_sum[block_size/WARP_SIZE];
 
-    // pass 1: row max of (4*S + mask); Q already carried scale*0.25 into the GEMM
+    // pass 1: row max of (softcap(4*S) + mask); Q already carried scale*0.25 into the GEMM
     // When nkv_c <= 8*block_size (always true for chunk == 2048, block_size == 256),
     // cache the loaded logits in registers so pass 2 avoids re-reading S and mask from HBM2.
     // For T == half with 8-element alignment, vectorize S/mask loads and P stores to 16-byte uint4.
@@ -156,8 +163,14 @@ static __global__ void fattn_gemm_softmax(
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const float2 sf = __half22float2(sh2[i]);
-                    float v0 = 4.0f * sf.x;
-                    float v1 = 4.0f * sf.y;
+                    float v0, v1;
+                    if constexpr (use_softcap) {
+                        v0 = logit_softcap * tanhf(scale_s * sf.x);
+                        v1 = logit_softcap * tanhf(scale_s * sf.y);
+                    } else {
+                        v0 = 4.0f * sf.x;
+                        v1 = 4.0f * sf.y;
+                    }
                     if (mh_aligned) {
                         const float2 mf = __half22float2(mh2[i]);
                         v0 += mf.x;
@@ -176,7 +189,12 @@ static __global__ void fattn_gemm_softmax(
             for (int k = 0; k < 8; ++k) {
                 const int j = tid + k * block_size;
                 if (j < nkv_c) {
-                    float v = 4.0f*fattn_gemm_to_f(Sh[j]);
+                    float v;
+                    if constexpr (use_softcap) {
+                        v = logit_softcap * tanhf(scale_s * fattn_gemm_to_f(Sh[j]));
+                    } else {
+                        v = 4.0f * fattn_gemm_to_f(Sh[j]);
+                    }
                     if (mh) {
                         v += __half2float(mh[j]);
                     }
@@ -186,7 +204,12 @@ static __global__ void fattn_gemm_softmax(
             }
         } else {
             for (int j = tid; j < nkv_c; j += block_size) {
-                float v = 4.0f*fattn_gemm_to_f(Sh[j]);
+                float v;
+                if constexpr (use_softcap) {
+                    v = logit_softcap * tanhf(scale_s * fattn_gemm_to_f(Sh[j]));
+                } else {
+                    v = 4.0f * fattn_gemm_to_f(Sh[j]);
+                }
                 if (mh) {
                     v += __half2float(mh[j]);
                 }
@@ -198,7 +221,12 @@ static __global__ void fattn_gemm_softmax(
         for (int k = 0; k < 8; ++k) {
             const int j = tid + k * block_size;
             if (j < nkv_c) {
-                float v = 4.0f*fattn_gemm_to_f(Sh[j]);
+                float v;
+                if constexpr (use_softcap) {
+                    v = logit_softcap * tanhf(scale_s * fattn_gemm_to_f(Sh[j]));
+                } else {
+                    v = 4.0f * fattn_gemm_to_f(Sh[j]);
+                }
                 if (mh) {
                     v += __half2float(mh[j]);
                 }
@@ -208,7 +236,12 @@ static __global__ void fattn_gemm_softmax(
         }
     } else {
         for (int j = tid; j < nkv_c; j += block_size) {
-            float v = 4.0f*fattn_gemm_to_f(Sh[j]);
+            float v;
+            if constexpr (use_softcap) {
+                v = logit_softcap * tanhf(scale_s * fattn_gemm_to_f(Sh[j]));
+            } else {
+                v = 4.0f * fattn_gemm_to_f(Sh[j]);
+            }
             if (mh) {
                 v += __half2float(mh[j]);
             }
@@ -271,7 +304,12 @@ static __global__ void fattn_gemm_softmax(
             }
         } else {
             for (int j = tid; j < nkv_c; j += block_size) {
-                float v = 4.0f*fattn_gemm_to_f(Sh[j]);
+                float v;
+                if constexpr (use_softcap) {
+                    v = logit_softcap * tanhf(scale_s * fattn_gemm_to_f(Sh[j]));
+                } else {
+                    v = 4.0f * fattn_gemm_to_f(Sh[j]);
+                }
                 if (mh) {
                     v += __half2float(mh[j]);
                 }
@@ -293,7 +331,12 @@ static __global__ void fattn_gemm_softmax(
         }
     } else {
         for (int j = tid; j < nkv_c; j += block_size) {
-            float v = 4.0f*fattn_gemm_to_f(Sh[j]);
+            float v;
+            if constexpr (use_softcap) {
+                v = logit_softcap * tanhf(scale_s * fattn_gemm_to_f(Sh[j]));
+            } else {
+                v = 4.0f * fattn_gemm_to_f(Sh[j]);
+            }
             if (mh) {
                 v += __half2float(mh[j]);
             }
@@ -328,12 +371,17 @@ static __global__ void fattn_gemm_softmax(
 // softmax skips the mask for every chunk of row t that ends at or before it. General, not
 // causal-specific: a mask with nonzero entries early (sliding window, other sequences) just
 // skips less. -0.0 counts as zero (adding it is a no-op for the max and the exp); NaN counts as
-// nonzero, the conservative direction. Stays on the GPU: a host read would synchronize, and
-// under -sm tensor the host thread feeding the other GPU would stall behind it.
+// nonzero, the conservative direction.
+//
+// When chunk_active != nullptr, also marks chunk_active[ci] = 1 iff any query row t has at least
+// one finite/non-(-inf) mask entry (!(mf <= -FLT_MAX/4), so NaN is conservatively active) in
+// chunk [ci*chunk, min((ci+1)*chunk, nkv)). The host reads back the tiny <= 128 B array once per
+// sequence before the KV-head loop to skip fully-masked chunks (causal/SWA/unified-KV).
 template <int block_size>
 static __global__ void fattn_gemm_mask_first_nz(
         const half * __restrict__ mask, float * __restrict__ first,
-        const int64_t s_mask, const int nkv) {
+        uint8_t * __restrict__ chunk_active,
+        const int64_t s_mask, const int nkv, const int chunk) {
     const int t   = blockIdx.x;
     const int tid = threadIdx.x;
     const half * mh = mask + (int64_t) t*s_mask;
@@ -342,9 +390,22 @@ static __global__ void fattn_gemm_mask_first_nz(
 
     // track max(-j) over nonzero entries, i.e. the smallest nonzero j, as an exact float (j < 2^24)
     float neg = -(float) nkv;
-    for (int j = tid; j < nkv; j += block_size) {
-        if (__half2float(mh[j]) != 0.0f) {
-            neg = fmaxf(neg, -(float) j);
+    const int n_chunks = (nkv + chunk - 1) / chunk;
+    for (int ci = 0; ci < n_chunks; ++ci) {
+        const int c0    = ci * chunk;
+        const int nkv_c = min(chunk, nkv - c0);
+        bool active = false;
+        for (int j = tid; j < nkv_c; j += block_size) {
+            const float mf = __half2float(mh[c0 + j]);
+            if (mf != 0.0f) {
+                neg = fmaxf(neg, -(float) (c0 + j));
+            }
+            if (!(mf <= -FLT_MAX/4.0f)) {
+                active = true;
+            }
+        }
+        if (chunk_active && __syncthreads_or(active) && tid == 0) {
+            chunk_active[ci] = 1;
         }
     }
     neg = warp_reduce_max(neg);
@@ -514,29 +575,21 @@ bool ggml_cuda_flash_attn_ext_gemm_supported(const ggml_tensor * dst) {
     if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
-    if (K->ne[0] != V->ne[0]) {
-        return false;
-    }
     // Only worth it once attention dominates; short contexts keep the tile kernel.
     if (Q->ne[1] < 128 || K->ne[1] < 4096) {
         return false;
     }
-    float max_bias = 0.0f, logit_softcap = 0.0f;
-    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
-    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
-    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    if (max_bias != 0.0f) {
         return false;
     }
     if (Q->ne[2] % K->ne[2] != 0) {
         return false;
     }
-    // The softmax kernel takes a single flat mask pointer: it applies mask->nb[1] per query
-    // row but nothing per head or per sequence, while the sequence loop below advances Q, K,
-    // V and dst by their nb[3]. Upstream's tile kernel offsets the mask by
-    // nb33*(sequence % ne33) (fattn-tile.cuh:860); this path has no equivalent, so a mask
-    // that is not broadcast across heads and sequences would silently be read from
-    // sequence 0 for every sequence. Decline those shapes and let the tile kernel take them.
-    if (mask->ne[2] != 1 || mask->ne[3] != 1) {
+    // Per-head masks (mask->ne[2] > 1) are not supported; per-sequence masks (mask->ne[3] >= 1)
+    // are indexed via (s % mask->ne[3])*mask->nb[3] inside the sequence loop.
+    if (mask->ne[2] != 1) {
         return false;
     }
     // F16 needs no conversion at all (cuBLAS takes an arbitrary lda, so we point it straight
@@ -554,13 +607,13 @@ bool ggml_cuda_flash_attn_ext_gemm_supported(const ggml_tensor * dst) {
         // same call (fattn-common.cuh:1036, GGML_ASSERT(K->nb[0] == ts)); a permuted view
         // would otherwise be read with the wrong stride and silently produce plausible-looking
         // attention. Decline instead, so such a tensor falls back to the tile kernel.
-        if (t->nb[0] != ggml_type_size(t->type)) {
+        if (t->nb[0] != ggml_type_size(t->type) || t->nb[1] % ggml_type_size(t->type) != 0) {
             return false;
         }
     }
-    // PREC=32 is slower than flash_attn_tile for small head dims (e.g. D=64) because S/P traffic
-    // dominates when attention FLOPs per element are 4x smaller than at D=256.
-    if (K->ne[0] < 128 && ggml_cuda_fa_gemm_prec32()) {
+    // PREC=32 is slower than flash_attn_tile for small head dims (e.g. D=64 or DV=64) because S/P
+    // traffic dominates when attention FLOPs per element are 4x smaller than at D=256.
+    if (std::min(K->ne[0], V->ne[0]) < 128 && ggml_cuda_fa_gemm_prec32()) {
         return false;
     }
     // PREC=32 reads V as fp32: in place for F32, otherwise it needs a strided fp32 dequantizer.
@@ -588,7 +641,10 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int64_t gqa = nh / nhkv;
 
     float scale = 1.0f;
-    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+    float logit_softcap = 0.0f;
+    memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    const bool use_softcap = logit_softcap != 0.0f;
 
     cudaStream_t stream = ctx.stream();
     cublasHandle_t cublas = ctx.cublas_handle();
@@ -598,9 +654,14 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
     // 2048 keeps that near 100 MB at nt=2048, gqa=6, versus 512 MiB for the tile
     // path's whole-cache f16 conversion.
     const int64_t chunk = 2048;
+    const int64_t n_chunks = (nkv + chunk - 1) / chunk;
 
     const bool prec32 = ggml_cuda_fa_gemm_prec32();
     const bool pv_transposed = !prec32 && DV < 128;
+
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
+    const bool skip_masked_chunks = (capture_status == cudaStreamCaptureStatusNone);
 
     ggml_cuda_pool & pool = ctx.pool();
     // ORDER MATTERS: the VMM pool requires frees in exact reverse order of allocations, and
@@ -626,10 +687,12 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
     ggml_cuda_pool_alloc<half>  Otmp(pool);
     ggml_cuda_pool_alloc<float> Otmp32(pool);
     if (prec32) { Otmp32.alloc(DV*nt*gqa); } else { Otmp.alloc(DV*nt*gqa); }
-    ggml_cuda_pool_alloc<float> m_state(pool, nt*gqa);
-    ggml_cuda_pool_alloc<float> l_state(pool, nt*gqa);
-    ggml_cuda_pool_alloc<float> corr(pool, nt*gqa);
-    ggml_cuda_pool_alloc<float> mask_first(pool, nt);
+    ggml_cuda_pool_alloc<float>   m_state(pool, nt*gqa);
+    ggml_cuda_pool_alloc<float>   l_state(pool, nt*gqa);
+    ggml_cuda_pool_alloc<float>   corr(pool, nt*gqa);
+    ggml_cuda_pool_alloc<float>   mask_first(pool, nt);
+    ggml_cuda_pool_alloc<uint8_t> chunk_active(pool, n_chunks);
+    std::vector<uint8_t> h_chunk_active(n_chunks, 1);
 
     // F16 is used in place, with cuBLAS's lda doing the striding -- no copy, no scratch.
     const bool K_is_f16 = K->type == GGML_TYPE_F16;
@@ -649,15 +712,34 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int64_t dst_s2 = dst->nb[2]/sizeof(float);
     const int64_t s_mask = mask->nb[1]/sizeof(half);
 
-    // Where each mask row stops being zero; the mask is shared by every sequence and head.
-    {
+    // Analyze mask per sequence (or once before the loop when mask->ne[3] == 1): find each row's
+    // first nonzero column and mark which KV chunks have at least one non-(-inf) mask entry.
+    auto analyze_mask = [&](const half * mask_s) {
+        if (skip_masked_chunks) {
+            CUDA_CHECK(cudaMemsetAsync(chunk_active.ptr, 0, n_chunks * sizeof(uint8_t), stream));
+        }
         dim3 grid(nt, 1, 1);
         fattn_gemm_mask_first_nz<256><<<grid, 256, 0, stream>>>(
-            (const half *) mask->data, mask_first.ptr, s_mask, (int) nkv);
+            mask_s, mask_first.ptr, skip_masked_chunks ? chunk_active.ptr : nullptr,
+            s_mask, (int) nkv, (int) chunk);
         CUDA_CHECK(cudaGetLastError());
+        if (skip_masked_chunks) {
+            CUDA_CHECK(cudaMemcpyAsync(h_chunk_active.data(), chunk_active.ptr,
+                n_chunks * sizeof(uint8_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+    };
+
+    if (mask->ne[3] == 1) {
+        analyze_mask((const half *) mask->data);
     }
 
     for (int64_t s = 0; s < ns; ++s) {
+        const half * mask_s = (const half *) ((const char *) mask->data + (s % mask->ne[3])*mask->nb[3]);
+        if (mask->ne[3] > 1) {
+            analyze_mask(mask_s);
+        }
+
         for (int64_t kvh = 0; kvh < nhkv; ++kvh) {
             const int64_t head0 = kvh*gqa;
 
@@ -682,7 +764,10 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                 CUDA_CHECK(cudaGetLastError());
             }
 
-            for (int64_t c = 0; c < nkv; c += chunk) {
+            for (int64_t c = 0, ci = 0; c < nkv; c += chunk, ++ci) {
+                if (!h_chunk_active[ci]) {
+                    continue;
+                }
                 const int64_t nkv_c = std::min(chunk, nkv - c);
 
                 // Dequantize just this chunk of K and V (or, for f16, use the cache in place).
@@ -783,13 +868,25 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                 {
                     dim3 grid(nt, gqa, 1);
                     if (prec32) {
-                        fattn_gemm_softmax<256, float><<<grid, 256, 0, stream>>>(
-                            S32.ptr, P32.ptr, (const half *) mask->data, mask_first.ptr,
-                            m_state.ptr, l_state.ptr, corr.ptr, nkv_c, c, nt, s_mask, nkv_c*nt);
+                        if (use_softcap) {
+                            fattn_gemm_softmax<256, float, true><<<grid, 256, 0, stream>>>(
+                                S32.ptr, P32.ptr, mask_s, mask_first.ptr,
+                                m_state.ptr, l_state.ptr, corr.ptr, nkv_c, c, nt, s_mask, nkv_c*nt, logit_softcap);
+                        } else {
+                            fattn_gemm_softmax<256, float, false><<<grid, 256, 0, stream>>>(
+                                S32.ptr, P32.ptr, mask_s, mask_first.ptr,
+                                m_state.ptr, l_state.ptr, corr.ptr, nkv_c, c, nt, s_mask, nkv_c*nt, 0.0f);
+                        }
                     } else {
-                        fattn_gemm_softmax<256, half><<<grid, 256, 0, stream>>>(
-                            S.ptr, P.ptr, (const half *) mask->data, mask_first.ptr,
-                            m_state.ptr, l_state.ptr, corr.ptr, nkv_c, c, nt, s_mask, nkv_c*nt);
+                        if (use_softcap) {
+                            fattn_gemm_softmax<256, half, true><<<grid, 256, 0, stream>>>(
+                                S.ptr, P.ptr, mask_s, mask_first.ptr,
+                                m_state.ptr, l_state.ptr, corr.ptr, nkv_c, c, nt, s_mask, nkv_c*nt, logit_softcap);
+                        } else {
+                            fattn_gemm_softmax<256, half, false><<<grid, 256, 0, stream>>>(
+                                S.ptr, P.ptr, mask_s, mask_first.ptr,
+                                m_state.ptr, l_state.ptr, corr.ptr, nkv_c, c, nt, s_mask, nkv_c*nt, 0.0f);
+                        }
                     }
                     CUDA_CHECK(cudaGetLastError());
                 }
