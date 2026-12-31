@@ -1,6 +1,6 @@
-# Fork extensions (`patches/0021`–`0028`): MXFP4 MoE, `gpt-oss:20B`, and GP100 FlashAttention
+# Fork extensions (`patches/0021`–`0029`): MXFP4 MoE, `gpt-oss:20B`, and GP100 FlashAttention
 
-This fork (`Ninnamon12/p100-llama-cpp`) builds on upstream [`qr0n/p100-llama-cpp`](https://github.com/qr0n/p100-llama-cpp) (`b10660` + `patches/0001`–`0020`) with eight additional `sm_60` patches (`0021`–`0028`). All measurements below were taken on a single **Tesla P100-PCIE-16GB** (PCIe 3.0 x4, CUDA 12.4.1, driver `580.196.07`, Ubuntu 26.04.1 LTS) running **`gpt-oss:20B` MXFP4** (`24` layers, `D=DV=64`, `64` Q / `8` KV heads, `32` experts top-4, `K=2880`, 12 SWA-128 + 12 full-attention layers with `attn_sinks`, `201,088`-vocab `Q8_0` `output.weight`).
+This fork (`Ninnamon12/p100-llama-cpp`) builds on upstream [`qr0n/p100-llama-cpp`](https://github.com/qr0n/p100-llama-cpp) (`b10660` + `patches/0001`–`0020`) with nine additional `sm_60` patches (`0021`–`0029`). All measurements below were taken on a single **Tesla P100-PCIE-16GB** (PCIe 3.0 x4, CUDA 12.4.1, driver `580.196.07`, Ubuntu 26.04.1 LTS) running **`gpt-oss:20B` MXFP4** (`24` layers, `D=DV=64`, `64` Q / `8` KV heads, `32` experts top-4, `K=2880`, 12 SWA-128 + 12 full-attention layers with `attn_sinks`, `201,088`-vocab `Q8_0` `output.weight`).
 
 ---
 
@@ -20,11 +20,11 @@ This fork (`Ninnamon12/p100-llama-cpp`) builds on upstream [`qr0n/p100-llama-cpp
 | `q8_0/q8_0` KV `tg128 @ d0` (`0025 → 0027`) | `78.4 t/s` (`0025`) | **`129.49 t/s`** | **+65.2%** (+24.9% over `0026`) |
 | `q8_0/q8_0` KV `tg128 @ d32768` (`0025 → 0027`) | `56.1 t/s` (`0025`) | **`99.70 t/s`** | **+77.7%** (+19.6% over `0026`) |
 
-All new device paths are guarded to `sm_60` (`GGML_CUDA_CC_PASCAL`) and carry runtime kill switches. `tools/verify-source.sh` passes (`OK: llama.cpp/ == b10660 + 28 patches`).
+All new device paths are guarded to `sm_60` (`GGML_CUDA_CC_PASCAL`) and carry runtime kill switches. `tools/verify-source.sh` passes (`OK: llama.cpp/ == b10660 + 29 patches`).
 
 ---
 
-## What worked (patches `0021`–`0028`)
+## What worked (patches `0021`–`0029`)
 
 ### `0021` — Relax `Q8_0`/`IQ4_NL` MMVQ and `RMSNorm` to `K % 32 == 0`
 Models whose hidden size is a multiple of 32 but not `QK_K = 256` (such as `gpt-oss:20B` with `K = 2880`, where `Q8_0` rows are `3060` bytes = 4-byte aligned) previously bypassed `gp100_mmvq_b32` and `gp100_rms_norm_mul`.
@@ -36,26 +36,6 @@ Adds a GP100 `sm_60` `HFMA2` matrix-vector path (`gp100_mmvq_mxfp4`) for `GGML_T
 - Uses `+12`-shifted `PRMT` register lookups (zero shared-memory LUT bank conflicts), reuses `gp100_cache` from preceding RMSNorms, and raises the `sm_60`-only MXFP4 `mmid` batch cap from `4` to `8`.
 - **Measured (`0021` + `0022`):** `llama-bench tg128` `79.10 → 97.37 t/s` (**+23.1%**); `test-backend-ops perf MUL_MAT_ID` (`32×4`, `2880×2880`): `n=1` `184.7 → 111.2 µs` (`1.66×`), `n=4` `654.3 → 393.6 µs` (`1.66×`), `n=8` `3,121 → 756.3 µs` (**`4.13×`**).
 - **Kill switch:** `GGML_CUDA_GP100_MMVQ_DISABLE=1`.
-
-### `0028` — `BN=128` packed-B + `E2M1 -> FP16` MXFP4 MMQ prefill
-Optimizes `0023`'s `gp100_mmq_mxfp4_id` MoE prefill GEMM based on SASS profiling and roofline analysis:
-- **Direct `E2M1 -> FP16` bit-shift unpack:** Ports `0027`'s `2× LOP3.0xF8` unpack (`e ∈ [99, 128]` exact FP16 scale `d16 = (e - 98) << 10`, FP32 fallback `ggml_cuda_e8m0_to_fp32(e) * 16384.0f`) across all MXFP4 MMQ kernels (bit-identical `max_diff = 0.000e+00` vs `0023`).
-- **Eliminates `apply_glu` I-cache bloat:** Replaces `template <bool GLU, bool HAS_BIAS>` with `template <int GLU_OP>` (`-1`, `SWIGLU`, `GEGLU`, `SWIGLU_OAI`), stopping `nvcc` from inlining a 4-way `switch (glu_op)` 64 times in the unrolled epilogue (`CONSTANT[2]` `808 B → 4 B`, `gate+up` code size `~58.6 KB → ~30 KB`, fitting Pascal's 32 KB L1 I-cache).
-- **Large-batch `BN=128` double-buffered GEMM (`avg_toks_exp > 64`) + fused `B_packed` gather:**
-  - `gp100_mmq_build_b128_tiles` builds compact GPU tile worklists with optimal `rem_split = 96` (`rem > 96 → BN=128`, `64 < rem <= 96 → BN=64 + BN=32`, `33..64 → BN=64`, `1..32 → BN=32`), matching `0023`'s minimal 16-col average tail padding while eliminating ~87.5% empty-block grid launches.
-  - `gp100_mmq_gather_pack128` fuses gather, power-of-2 `amax` normalization, and `32×32` shared-memory transpose directly into contiguous per-tile `B_packed[tile_idx][K][128]` (64B coalesced writes, no `B_f16` buffer allocated).
-  - `gp100_mmq_mxfp4_b128` (`256` threads, `3 blk/SM`, `REG:80`, `SHARED:18432`, `STACK:0`) splits `qs` bytes `0..7` / `8..15` across warps `0..3` / `4..7` (halving per-thread `A` `LDG`s and registers, zero `STS.32` bank conflicts, true stage-0/stage-1 double-buffering) with coalesced `LDG.128 -> STS.128` for `B`.
-  - `gp100_mmq_mxfp4_b128_tail<64/32>` consumes tail tiles directly from `B_packed`.
-- **Upgraded small/medium-batch path (`avg_toks_exp <= 64`):** Uses `E2M1 -> FP16`, specialized `GLU_OP`, and `5 blk/SM` (`12,800 B` smem) for non-GLU `BN=64`.
-- **Measured (`gpt-oss-20b-MXFP4`, `-ngl 99 -fa 1 -b 2048 -ub 2048`):**
-  - Standalone MoE microbenchmark (`32` experts × `256` toks, `2880×2880`): `gate+up` `20.81 → 18.78 ms` (`13.06 → 14.47 TFLOPS`, **+10.8%**, `91.3%` of `MMA-only`); `down` `10.54 → 9.77 ms` (`12.90 → 13.91 TFLOPS`, **+7.8%**, `88.3%` of `MMA-only`).
-  - `pp512 @ d0`: `1,344.5 → 1,367.69 ± 6.63 t/s`
-  - `pp2048 @ d0`: `1,529.5 → 1,563.05 ± 0.28 t/s` (**+2.2%**)
-  - `pp2048 @ d4096`: `1,277.3 → 1,293.33 ± 1.91 t/s` (**+1.3%**)
-  - `pp2048 @ d32768`: `625.3 → 629.70 ± 2.30 t/s` (**+0.7%**)
-  - `tg128 @ d0`: **`135.50 ± 0.02 t/s`** (no decode regression)
-  - `test-backend-ops` (all MXFP4 ops): **`161/161` passed**; exhaustive `B128 + Tail(64/32) + Fused GLU + Bias` non-uniform routing stress suite: **`9/9` passed** (`0` NaNs); `-c 2048 -b 2048 -ub 2048` PPL `55.85 ± 3.17` vs stock `55.01 ± 3.11` (`0` NaNs, `1.97×` faster).
-- **Kill switch:** `GGML_CUDA_GP100_MMQ_DISABLE=1`.
 
 ### `0023` — FP16 `HFMA2` `MXFP4` `MUL_MAT_ID` tiled GEMM prefill
 Replaces emulated-`dp4a` MMQ for MoE MXFP4 prefill with a GPU-native double-buffered tiled GEMM (`gp100_mmq_mxfp4_id`).
@@ -142,6 +122,18 @@ Optimizes `0023`'s `gp100_mmq_mxfp4_id` MoE prefill GEMM based on SASS profiling
   - `tg128 @ d0`: **`135.50 ± 0.02 t/s`** (no decode regression)
   - `test-backend-ops` (all MXFP4 ops): **`161/161` passed**; exhaustive `B128 + Tail(64/32) + Fused GLU + Bias` non-uniform routing stress suite: **`9/9` passed** (`0` NaNs); `-c 2048 -b 2048 -ub 2048` PPL `55.85 ± 3.17` vs stock `55.01 ± 3.11` (`0` NaNs, `1.97×` faster).
 - **Kill switch:** `GGML_CUDA_GP100_MMQ_DISABLE=1`.
+
+### `0029` — Unified direct-`LDS` helper for all remaining staged MMVQ kernels
+Ports `0027`'s `__shared__` address-space fix across the remaining five staged MMVQ kernels (`gp100_mmvq_q6_K`, `gp100_mmvq_q6_K_nc`, `gp100_mmvq_q3_K`, `gp100_mmvq_b32_nc`, `gp100_mmvq_q3_K_nc`) and unifies `gp100_mmvq_b32` onto the same `gp100_lds_reader` helper:
+- **Zero generic `LD.E` on shared staging:** Replaces `(uintptr_t) bb` casts with integer word offsets on `const uint32_t * stage_u32` (`u32`, `u64`, `u16_even`, plus streaming `d_and_seed`/`next_u32_p2` using `__funnelshift_rc` to cut 1 `LDS`/row in `b32`/`b32_nc`). `cuobjdump -sass` confirms **`0` generic `LD.E`** and **`0` shared-memory `LEA.HI.X`** across every instantiation (`gp100_mmvq_q6_K<8,false>` `REG 202 → 137`, `<4,false>` `121 → 91`; `q6_K_nc<4,6>` `254 → 208`; `q3_K_nc<4,4>` `203 → 168`, `<4,6>` `STACK 8 → 0`, `<4,8>` `STACK 80 → 48`; `b32_nc<Q8_0>` `NC=5` `176 → 168`, `NC=7` `214 → 181`).
+- **Updated multi-column dispatch:** Unlocks `Q6_K_nc` across all `2..8` columns (`n=5` `232.2` vs `384.6 µs` generic = **`1.66×`**, `n=8` `502.7` vs `545.1 µs` = **`1.08×`**) and enables `IQ4_NL_nc` for `2..3` columns on large matrices (`ne[1] >= 2048`: `n=2` `108.8` vs `127.5 µs` = **`+17.2%`**, `n=3` `124.6` vs `158.4 µs` = **`+27.2%`**; `n=4..8` stay generic because cross-row activation CSE breaks at `NC >= 4`).
+- **Measured (`test-backend-ops perf MUL_MAT`, `4096×14336`, `0028 → 0029`):**
+  - `q6_K`: `n=1` `142.25 → 127.44 µs` (**+11.6%**), `n=2` `165.80 → 142.22 µs` (**+16.6%**), `n=4` `217.36 → 197.42 µs` (**+10.1%**), `n=5` `384.64 → 232.18 µs` (**+65.7%**), `n=8` `544.39 → 502.70 µs` (**+8.3%**)
+  - `q3_K`: `n=1` `111.82 → 98.65 µs` (**+13.4%**), `n=2` `137.72 → 124.95 µs` (**+10.2%**), `n=4` `236.67 → 228.93 µs` (**+3.4%**), `n=8` `412.12 → 358.11 µs` (**+15.1%**)
+  - `q8_0`: `n=1` `115.60 → 115.60 µs` (HBM2-bound), `n=2` `134.60 → 132.33 µs` (**+1.7%**), `n=4` `251.77 → 237.45 µs` (**+6.0%**), `n=8` `515.11 → 502.68 µs` (**+2.5%**)
+  - `iq4_nl`: `n=1` `74.29 → 71.27 µs` (**+4.2%**), `n=2` `127.20 → 108.75 µs` (**+17.0%**), `n=3` `158.41 → 124.55 µs` (**+27.2%**)
+  - `test-backend-ops test`: `MUL_MAT (q6_K|q3_K|q8_0|iq4_nl)` **`145/145` passed**, `MUL_MAT_VEC_FUSION` **`446/446` passed**.
+- **Kill switch:** `GGML_CUDA_GP100_MMVQ_DISABLE=1`.
 
 ---
 

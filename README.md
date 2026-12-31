@@ -13,9 +13,9 @@ This repo ships a ready-to-build llama.cpp with every patch already applied:
     # two P100s: tensor split is where patches 0003/0004 apply
     llama.cpp/build/bin/llama-server -m model.gguf -ngl 99 -sm tensor
 
-`llama.cpp/` is upstream **`b10660`** plus `patches/0001`-`0028` (`0001`-`0020` from
+`llama.cpp/` is upstream **`b10660`** plus `patches/0001`-`0029` (`0001`-`0020` from
 upstream [`qr0n/p100-llama-cpp`](https://github.com/qr0n/p100-llama-cpp) plus fork
-extensions `0021`-`0028`), nothing else; `tools/verify-source.sh` re-derives it from
+extensions `0021`-`0029`), nothing else; `tools/verify-source.sh` re-derives it from
 upstream and diffs to prove that.
 
 What you get depends on your setup:
@@ -29,7 +29,7 @@ What you get depends on your setup:
 | any pre-Volta card, long context | `0010`, **code from [Kmic-68's fork](https://github.com/Kmic-68/llama.cpp)** | cuBLAS-GEMM flash attention for long prefill plus GQA-6 tile kernels: **qwen3.8-27b pp2048 at 32k depth 285.6 -> 352.9 (+23.6%)** on cuBLAS 12.4, perplexity unchanged; on any other cuBLAS `0015` runs it in fp32, which gives 295 (+3.4%) — see [`docs/long-context-attention.md`](docs/long-context-attention.md) |
 | any P100, Qwen3.8 / Qwen3-Next style gated delta-net model | `0009` (on top of `0007`/`0008`) | the recurrent-state plumbing folded into its kernels: **qwen3.8-27b real-use decode 32.3 -> 35.3 tok/s (+9.1%)**, 480 fewer kernel launches per token, output bit-identical — see [`docs/delta-net-fusions.md`](docs/delta-net-fusions.md). `0018` packs 4 state columns per warp in prefill: **pp2048 446.7 -> 463.8 (+3.8%)**, also bit-identical |
 | one P100, K-quant model (Q4_K_M etc.) | `0001` + `0002` | the big decode win, e.g. +33% tg on Llama-3.1-8B |
-| any P100 | `0005`, and the default f16 KV cache (do **not** pass `-ctk q8_0`) | ~+5% prompt processing; f16 KV grows to +24% tg at long context |
+| any P100 | `0005`, and the default f16 KV cache (or `0026`'s direct-tile `-ctk q8_0 -ctv q8_0` when VRAM is tight) | ~+5% prompt processing; f16 KV stays ~4–8% faster on decode when it fits (vs +24% before `0026`'s direct-tile `q8_0/q8_0` path) |
 | two P100s with `-sm tensor` | all of the above + `0003` + `0004` | a further ~+15% prompt processing, +10% tg |
 | three or more P100s with `-sm tensor` | all of the above + `0006` | one user report (4 cards): dense 27B **+70-90% tg over stock**; see "Three or more cards" below, including an open bug |
 | P40 / GTX 10xx (sm_61) | `0001`, `0005` | small; `0002` is GP100-only by design. `./build.sh` detects the card; pass `CUDA_ARCH="60;61"` for a binary that serves both |
@@ -223,7 +223,7 @@ GLU, and scaled `MUL_MAT`/GLU from fusing and falling back to int8 `mul_mat_vec_
 on GP100 (`test-backend-ops` `MUL_MAT_VEC_FUSION` 446/446 pass; `nvprof` shows 0
 fused int8 fallbacks across all 7 GP100 quant types while plain SwiGLU stays fused).
 
-**Fork extensions (`0021`–`0026`, `Ninnamon12/p100-llama-cpp`)** — see
+**Fork extensions (`0021`–`0029`, `Ninnamon12/p100-llama-cpp`)** — see
 [`docs/mxfp4-and-gpt-oss.md`](docs/mxfp4-and-gpt-oss.md) for full details, kill
 switches, and negative results:
 
@@ -251,6 +251,18 @@ switches, and negative results:
   `0 MiB` FP16 staging) plus an `sm_60` `HFMA2` `Q8_0` K-cache path in `fattn-vec.cuh`,
   speeding up `q8_0/q8_0` decode on `gpt-oss:20B` by **`+32.3%` (`d0`) to `+63.1%`
   (`d64k`, `43.4 -> 70.7 t/s`)** and `Qwen3.8` `D=256` FA by **2.34–2.61x**.
+- **`0027`** replaces `gp100_mmvq_mxfp4`'s LUT with direct IEEE-754 `E2M1 -> FP16`
+  bit-shift unpack (`18 -> 11` instr/8w, 5.2–7.9x lower NMSE), eliminates 64-bit `XMAD`
+  rematerialization (`-67%`) and generic `LD.E` in `mxfp4`/`b32`, and adds 56-SM wave
+  tuning (`gpt-oss:20B` `tg128 @ d0` `107.6 -> 135.1 t/s`, **+25.6%**).
+- **`0028`** upgrades MXFP4 MoE prefill GEMM with `E2M1 -> FP16`, specialized `GLU_OP`
+  (fixing `apply_glu` I-cache bloat), and fused `gather_pack128` + `BN=128` (`14.47 TFLOPS`
+  `gate+up`, `gpt-oss:20B` `pp2048 @ d0` `1,529.5 -> 1,563.1 t/s`, **+2.2%**).
+- **`0029`** factors `gp100_lds_reader` to replace `(uintptr_t) bb` shared-memory casts
+  with pure 32-bit `LDS` (`0` generic `LD.E`) in the remaining five staged MMVQ kernels
+  (`q6_K`, `q6_K_nc`, `q3_K`, `b32_nc`, `q3_K_nc`) plus `b32`, unlocking `Q6_K_nc` across
+  `2..8` cols (`n=5` **1.66x** vs generic) and `IQ4_NL_nc` at `2..3` cols (**+17–27%**),
+  and boosting `Q6_K`/`Q3_K`/`Q8_0`/`IQ4_NL` `MUL_MAT` by `+1.7%` to `+16.6%`.
 
 `0001` and `0002` are 61 added lines across two files: one architecture-neutral,
 the other guarded to GP100 and byte-identical SASS on every other card. `0003` and
@@ -460,7 +472,7 @@ hence the explicit gcc-13.
 
 | path | |
 |---|---|
-| `llama.cpp/` | upstream `b10660` + all 26 patches (`0001`–`0026`), ready to build |
+| `llama.cpp/` | upstream `b10660` + all 29 patches (`0001`–`0029`), ready to build |
 | `build.sh` | CUDA 12 / sm_60 build of `llama.cpp/`; `CUDA_ARCH`, `JOBS` overridable |
 | `tools/verify-source.sh` | re-derives `llama.cpp/` from upstream + `patches/` and diffs it |
 | `bench/sweep.cu` | self-verifying arithmetic and bandwidth sweep for GP100 — the source of the fp16-vs-int8 numbers above |
